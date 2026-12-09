@@ -12,7 +12,8 @@ a view line; the caller always wraps the result in double quotes. Guarantees of 
   quotes nor escape them;
 * at most ``limit`` characters, the last one being ``…`` when the text was cut;
 * it never starts with ``#`` (a leading ``#`` becomes the full-width U+FF03) and never starts like
-  an element, window or screen id: ``e12`` becomes ``e_12`` (``[ews]`` followed by a digit).
+  an element, window or screen id: ``e12`` becomes ``e_12`` (``[ews]`` followed by any numeric
+  character, superscripts and other scripts included).
 
 The last rule is defence in depth: text inside quotes never starts a line, but a reader that sees a
 name beginning with ``# `` or ``e12 btn`` could still be misled. Look-alike quote characters
@@ -32,7 +33,6 @@ ELLIPSIS = "…"
 _LINE_BREAK = r"\r\n|[\n\r\v\f\x85\u2028\u2029]"
 _BREAK_RUN = re.compile(rf"\s*(?:{_LINE_BREAK})\s*")
 _BREAK = re.compile(_LINE_BREAK)
-_ID_LIKE = re.compile(r"^([ews])(?=\d)", re.IGNORECASE)
 
 
 def _replace_controls(text: str) -> str:
@@ -61,7 +61,9 @@ def _truncate(text: str, limit: int) -> str:
 def _guard_start(text: str) -> str:
     if text.startswith("#"):
         return "\uff03" + text[1:]
-    return _ID_LIKE.sub(lambda m: m.group(1) + "_", text)
+    if text[:1].lower() in {"e", "w", "s"} and text[1:2].isnumeric():
+        return text[:1] + "_" + text[1:]  # numeric look-alikes too (superscripts, other scripts)
+    return text
 
 
 def clean(text: str, limit: int) -> str:

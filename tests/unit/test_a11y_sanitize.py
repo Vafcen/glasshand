@@ -2,6 +2,7 @@
 
 import unicodedata
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -55,7 +56,7 @@ def test_clean_fuzz(text: str, limit: int) -> None:
 @given(NASTY)
 def test_no_id_like_start(text: str) -> None:
     out = untrusted(text, 60)
-    assert not (out[:1].lower() in "ews" and out[1:2].isdigit())
+    assert not (out[:1].lower() in "ews" and out[1:2].isnumeric())
 
 
 @given(NASTY)
@@ -139,3 +140,9 @@ def test_text_summary() -> None:
     assert text_summary("a\r\nb\r\n") == "(2 lines, 6 chars)"
     assert text_summary("\n") == "(1 lines, 1 chars)"
     assert text_summary("a\u2028b\x85c") == "(3 lines, 5 chars)"
+
+
+@pytest.mark.parametrize("text", ["W\u00b9", "e\u0661\u0662 btn", "s\u2163", "E7"])
+def test_numeric_look_alikes_after_an_id_letter_are_neutralised(text: str) -> None:
+    out = untrusted(text, 60)
+    assert out[1] == "_"
