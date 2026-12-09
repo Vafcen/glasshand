@@ -106,6 +106,10 @@ def _kill_group(proc: subprocess.Popen[Any]) -> None:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait(timeout=5)
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
 
 
 async def _wait_for_a11y_bus(address: str, launcher: subprocess.Popen[Any]) -> None:
