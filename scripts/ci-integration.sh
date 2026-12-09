@@ -56,7 +56,7 @@ session)
     exec env -i \
         "PATH=$PATH" "HOME=$HOME" "LANG=C.UTF-8" \
         "XDG_CONFIG_HOME=$work/config" "XDG_STATE_HOME=$work/state" \
-        "XDG_RUNTIME_DIR=$work/runtime" \
+        "XDG_RUNTIME_DIR=$work/runtime" "GLASSHAND_ISOLATED_SESSION=1" \
         dbus-run-session -- "$SELF" inner "$@"
     ;;
 inner)

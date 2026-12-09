@@ -33,6 +33,10 @@ _MONITOR_STARTUP_SECONDS = 0.5
 
 
 def _isolated_session() -> bool:
+    # Both markers: the test display and the flag only scripts/ci-integration.sh sets inside its
+    # fresh dbus-run-session, so gsettings and dbus-monitor never run on a real session bus.
+    if os.environ.get("GLASSHAND_ISOLATED_SESSION") != "1":
+        return False
     try:
         return resolve_test_display(os.environ) is not None
     except UnsafeDisplayError:
