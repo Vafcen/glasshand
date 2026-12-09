@@ -153,15 +153,20 @@ def test_keylog_apps_are_read_fully(
     nodes = list(walk(tree.root))
     by_name = {n.name: n for n in nodes if n.name}
     assert "Name" in by_name and "Text" in by_name["Name"].interfaces
-    password = by_name["Password"]
-    assert password.role == "password text"
-    assert password.value is None
-    save = by_name["Save"]
+    dump = "\n".join(
+        f"  {n.role!r} {n.name!r} states={sorted(n.states)} kids={n.child_count}" for n in nodes
+    )
+    # GTK4's PasswordEntry is a named container whose inner, unnamed text node carries the
+    # password role; GTK3's entry is both. Every password node must be found and left unread.
+    secrets = [n for n in nodes if n.role == "password text" or "password" in n.states]
+    assert secrets, f"no password node in the tree:\n{dump}"
+    assert all(n.value is None for n in secrets)
+    save = by_name.get("Save") or pytest.fail(f"no Save button:\n{dump}")
     assert save.role == "push button" and "sensitive" not in save.states
     assert any(n.child_count >= LIST_ITEMS for n in nodes)
     # No text read was ever sent to the password entry.
     text_targets = {path for member, path in bus.seen if member == "GetText"}
-    assert password.ref[1] not in text_targets
+    assert not {n.ref[1] for n in secrets} & text_targets
 
 
 def test_blocked_app_gives_a_partial_result_in_time(
