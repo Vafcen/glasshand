@@ -137,7 +137,7 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 ### 5.9 No network — S8, A3
 
 1. Server is stdio only; no listening or outgoing sockets.
-2. `security/nonet.py` installs `sys.addaudithook` at import: `socket.connect`/`socket.bind`/`socket.getaddrinfo` with `AF_INET`/`AF_INET6` raise and are logged; `AF_UNIX` (X11, D-Bus) allowed.
+2. `security/nonet.py` `install()`, called explicitly at startup, registers a `sys.addaudithook` hook: IP socket creation, `connect`, `bind`, `sendto` and every name resolution raise `PermissionError` and are logged; `AF_UNIX` (X11, D-Bus) allowed.
 3. CI runs the integration suite inside a network namespace without interfaces (`sudo unshare -n`); any network attempt fails the test.
 4. No dependency with network features is imported at runtime (checked by a test listing loaded modules).
 
