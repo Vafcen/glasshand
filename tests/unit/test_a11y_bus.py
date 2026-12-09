@@ -66,6 +66,18 @@ class FakeBus:
         self.disconnected = 0
         self.raises: Exception | None = None
         self.handlers: list[Callable[[Message], Any]] = []
+        self.gone = asyncio.Event()
+        self.gone_error: Exception | None = None
+
+    async def wait_for_disconnect(self) -> None:
+        await self.gone.wait()
+        if self.gone_error is not None:
+            raise self.gone_error
+
+    def drop(self, error: Exception | None = None) -> None:
+        """The peer hung up (or the connection broke with ``error``)."""
+        self.gone_error = error
+        self.gone.set()
 
     def add_message_handler(self, handler: Callable[[Message], Any]) -> None:
         self.handlers.append(handler)
@@ -474,12 +486,40 @@ def changed(value: Variant | None, invalidated: tuple[str, ...] = ()) -> Message
     )
 
 
+class Ticker:
+    """An injectable sleep: each ``tick`` lets one pending 5 s wait finish."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+        self._queue: asyncio.Queue[None] = asyncio.Queue()
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        await self._queue.get()
+
+    async def tick(self) -> None:
+        self._queue.put_nowait(None)
+        await settle()
+
+
+async def settle() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
 class Rig:
     def __init__(self, reader: Message | None = None) -> None:
         self.session = FakeBus(session_handler(reader=reader))
         self.atspi = FakeBus(lambda _m: ok(""))
         self.trips = 0
-        self.bus = A11yBus(0.05, Connector(self.session, self.atspi), on_trip=self.tripped)
+        self.ticker = Ticker()
+        self.bus = A11yBus(
+            0.05,
+            Connector(self.session, self.atspi),
+            on_trip=self.tripped,
+            recheck_interval_s=5.0,
+            sleep=self.ticker.sleep,
+        )
 
     def tripped(self) -> None:
         self.trips += 1
@@ -699,6 +739,150 @@ async def test_o6_launcher_missing_on_the_session_bus_starts_nothing() -> None:
     bus = A11yBus(0.05, Connector(session, None))
     assert await bus.connect() == UNAVAILABLE
     assert all(m.flags & MessageFlag.NO_AUTOSTART for m in session.sent)
+
+
+# -- the tripwire must not go blind silently ----------------------------------------------
+
+
+async def assert_refused_without_sending(rig: Rig) -> None:
+    sent = (len(rig.session.sent), len(rig.atspi.sent))
+    with pytest.raises(GlasshandError) as info:
+        await rig.bus.call(":1.9", "/x", "a.B", "M")
+    assert info.value.code is ErrorCode.A11Y_UNAVAILABLE
+    assert (len(rig.session.sent), len(rig.atspi.sent)) == sent
+
+
+def assert_lost(rig: Rig) -> None:
+    assert rig.bus.tripwire_lost
+    assert not rig.bus.screen_reader_on
+    assert not rig.bus.available
+    assert rig.bus.status_text() == "a11y: off (tripwire lost)"
+    assert rig.trips == 1
+    assert rig.atspi.disconnected == 1
+    assert rig.session.disconnected == 1
+
+
+@pytest.mark.parametrize("error", [None, ConnectionResetError("reset")])
+@sync
+async def test_session_connection_loss_latches_tripwire_lost(error: Exception | None) -> None:
+    rig = await rig_connected()
+    await settle()
+    rig.session.drop(error)
+    await settle()
+    assert_lost(rig)
+    await assert_refused_without_sending(rig)
+    assert await rig.bus.connect() == UNAVAILABLE  # the latch survives a reconnect
+
+
+@sync
+async def test_recheck_reads_every_interval_with_get_only() -> None:
+    rig = await rig_connected()
+    await settle()
+    assert rig.ticker.waits == [5.0]
+    before = len(rig.session.sent)
+    await rig.ticker.tick()
+    await rig.ticker.tick()
+    assert rig.ticker.waits == [5.0, 5.0, 5.0]
+    new = rig.session.sent[before:]
+    assert [(m.interface, m.member, m.body) for m in new] == [
+        ("org.freedesktop.DBus.Properties", "Get", ["org.a11y.Status", "ScreenReaderEnabled"])
+    ] * 2
+    assert all(m.flags & MessageFlag.NO_AUTOSTART for m in rig.session.sent)
+    assert rig.bus.available
+
+
+@sync
+async def test_recheck_finding_the_screen_reader_on_trips_like_the_signal() -> None:
+    rig = Rig()
+    flag = {"on": False}
+    base = rig.session.handler
+
+    def handler(msg: Message) -> Message | None:
+        if msg.member == "Get" and msg.body[1] == "ScreenReaderEnabled" and flag["on"]:
+            return boolean(True)
+        return base(msg)
+
+    rig.session.handler = handler
+    await rig.bus.connect()
+    await settle()
+    await rig.ticker.tick()
+    assert rig.bus.available
+    flag["on"] = True
+    await rig.ticker.tick()
+    assert rig.bus.screen_reader_on
+    assert rig.bus.status_text() == "a11y: off (screen reader on)"
+    assert rig.trips == 1
+    await assert_refused_without_sending(rig)
+    await rig.ticker.tick()  # the monitor is gone: no further reads
+    assert rig.ticker.waits == [5.0, 5.0]
+
+
+@pytest.mark.parametrize("failure", ["error-reply", "not-a-bool", "exception", "timeout"])
+@sync
+async def test_failed_recheck_latches_tripwire_lost(failure: str) -> None:
+    rig = Rig()
+    flag = {"fail": False}
+    base = rig.session.handler
+
+    def handler(msg: Message) -> Message | None:
+        if msg.member == "Get" and msg.body[1] == "ScreenReaderEnabled" and flag["fail"]:
+            if failure == "exception":
+                raise ConnectionResetError("gone")
+            if failure == "timeout":
+                return None
+            return err("x.Fail") if failure == "error-reply" else ok("v", Variant("s", "?"))
+        return base(msg)
+
+    rig.session.handler = handler
+    await rig.bus.connect()
+    await settle()
+    flag["fail"] = True
+    await rig.ticker.tick()
+    await asyncio.sleep(0.1)  # the timeout case waits out the 50 ms call budget
+    assert_lost(rig)
+    await assert_refused_without_sending(rig)
+
+
+@sync
+async def test_close_cancels_the_monitors_without_latching() -> None:
+    rig = await rig_connected()
+    await settle()
+    await rig.bus.close()
+    await settle()
+    assert not rig.bus.tripwire_lost
+    assert rig.trips == 0
+    assert rig.bus.status_text() == "a11y: unavailable"
+
+
+@sync
+async def test_a_trip_from_the_signal_stops_the_monitors() -> None:
+    rig = await rig_connected()
+    await settle()
+    rig.session.emit(changed(Variant("b", True)))
+    await settle()
+    rig.session.drop()  # our own disconnect must never turn into "tripwire lost"
+    await settle()
+    assert rig.bus.screen_reader_on
+    assert not rig.bus.tripwire_lost
+    assert rig.trips == 1
+
+
+@sync
+async def test_session_dropped_during_the_atspi_connect_is_caught_by_the_watcher() -> None:
+    session = FakeBus(session_handler())
+
+    async def connector(address: str | None) -> BusConnection:
+        if address is None:
+            return session
+        session.drop()  # the session connection dies while the AT-SPI bus connects
+        await settle()
+        return FakeBus(lambda _m: ok(""))
+
+    bus = A11yBus(0.05, connector)
+    assert (await bus.connect()).available  # the watcher notices on its first turn
+    await settle()
+    assert bus.tripwire_lost
+    assert not bus.available
 
 
 # -- default connector -----------------------------------------------------------------

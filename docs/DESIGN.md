@@ -313,6 +313,7 @@ Strategy (chosen):
 3. The bridge never starts or stops Orca.
 4. The tree of `gnome-shell` itself is excluded from reads (its a11y paths are part of the original crash surface, and its UI is not an agent target).
 5. If an app is not on the bus: `A11Y_UNAVAILABLE`, and the agent falls back to `screenshot` + coordinates.
+6. **Runtime tripwire** (THREAT_MODEL.md §5.2.4). While the bridge runs, the read-only client watches `ScreenReaderEnabled` through the `PropertiesChanged` signal of `org.a11y.Status` plus a `Properties.Get` re-read every 5 s. If someone else turns the screen reader on (or it was on at startup), AT-SPI traffic stops at once, every a11y call returns `A11Y_UNAVAILABLE` without being sent, a `security` audit event is written and `status` shows `a11y: off (screen reader on)`. If the tripwire itself can no longer see (session bus connection lost, re-read failed), it fails closed the same way with `a11y: off (tripwire lost)`. The state is latched until restart and nothing is reverted. With no AT-SPI bus at startup, `status` shows `a11y: unavailable` and nothing is started. Input over XTest is unaffected.
 
 ## 8. Rate limits (defaults)
 

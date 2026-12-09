@@ -16,6 +16,12 @@ its value is invalidated and so unknown), the client latches ``screen_reader_on`
 connections and refuses every later ``call`` with ``A11Y_UNAVAILABLE`` without sending
 anything. The latch never resets in this process and nothing is ever reverted. A signal that
 trips it needs no trust in its sender: tripping only turns accessibility *off*.
+
+Defence in depth: while a11y is on, the status is also re-read (``Properties.Get`` only) every
+``RECHECK_INTERVAL_S`` seconds, and a true value trips exactly like the signal. The tripwire
+must never go blind silently: if the session connection that carries the subscription drops, or
+a re-read fails, the client latches *tripwire lost* the same way (``a11y: off (tripwire
+lost)``), drops everything and refuses every later call without sending.
 """
 
 import asyncio
@@ -55,6 +61,13 @@ _STATUS_MATCH = (
 STATUS_ON = "a11y: on"
 STATUS_UNAVAILABLE = "a11y: unavailable"
 STATUS_SCREEN_READER = "a11y: off (screen reader on)"
+STATUS_TRIPWIRE_LOST = "a11y: off (tripwire lost)"
+
+RECHECK_INTERVAL_S = 5.0
+"""How often the status is re-read while a11y is on (THREAT_MODEL.md §5.2)."""
+
+_ON = "screen reader on"
+_LOST = "tripwire lost"
 
 _CHANGED_BODY_LEN = 3
 """``PropertiesChanged`` carries (interface, changed, invalidated)."""
@@ -82,6 +95,8 @@ class BusConnection(Protocol):
     def disconnect(self) -> None: ...
 
     def add_message_handler(self, handler: Callable[[Message], Any]) -> None: ...
+
+    async def wait_for_disconnect(self) -> None: ...
 
 
 Connector = Callable[[str | None], Awaitable[BusConnection]]
@@ -150,12 +165,15 @@ class A11yBus:
     ``call`` raises ``A11Y_UNAVAILABLE``.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - injection points for tests, all but the first keyword-only
         self,
         call_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
         connector: Connector = connect_dbus,
         exe_lookup: Callable[[int | None], str | None] = exe_of,
+        *,
         on_trip: Callable[[], None] | None = None,
+        recheck_interval_s: float = RECHECK_INTERVAL_S,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._timeout = call_timeout_s
         self._connector = connector
@@ -163,7 +181,10 @@ class A11yBus:
         self._on_trip = on_trip
         self._bus: BusConnection | None = None
         self._session: BusConnection | None = None
-        self._screen_reader_on = False
+        self._recheck_interval_s = recheck_interval_s
+        self._sleep = sleep
+        self._latched: str | None = None
+        self._monitors: list[asyncio.Task[None]] = []
 
     @property
     def available(self) -> bool:
@@ -173,19 +194,28 @@ class A11yBus:
     @property
     def screen_reader_on(self) -> bool:
         """Latched: the screen reader was on at startup or came on while the bridge ran."""
-        return self._screen_reader_on
+        return self._latched == _ON
+
+    @property
+    def tripwire_lost(self) -> bool:
+        """Latched: the tripwire went blind (connection dropped or a re-read failed)."""
+        return self._latched == _LOST
 
     def status_text(self) -> str:
         """The ``a11y:`` part of the ``status`` tool."""
-        if self._screen_reader_on:
+        if self._latched == _ON:
             return STATUS_SCREEN_READER
+        if self._latched == _LOST:
+            return STATUS_TRIPWIRE_LOST
         return STATUS_ON if self.available else STATUS_UNAVAILABLE
 
     async def connect(self) -> A11yState:
         """Subscribe to the status signal, read the status, then join the AT-SPI bus."""
         await self.close()
-        if self._screen_reader_on:  # the latch outlives every reconnect
-            return A11yState(enabled=None, screen_reader=True, available=False)
+        if self._latched is not None:  # the latch outlives every reconnect
+            return A11yState(
+                enabled=None, screen_reader=self.screen_reader_on or None, available=False
+            )
         try:
             return await self._connect()
         except Exception:  # an absent or broken bus is not fatal (O6)
@@ -213,12 +243,18 @@ class A11yBus:
         enabled = await self._read_status(session, "IsEnabled")
         screen_reader = await self._read_status(session, _SCREEN_READER)
         if screen_reader is True:  # already on at startup: AT-SPI is never used
-            self._trip("on at startup")
+            self._latch(_ON, "on at startup")
             return A11yState(enabled=enabled, screen_reader=True, available=False)
         self._bus = await self._connector(address)
-        if self._screen_reader_on:  # the signal arrived while the AT-SPI bus was connecting
+        if self._latched is not None:  # a latch fired while the AT-SPI bus was connecting
             await self.close()
-            return A11yState(enabled=enabled, screen_reader=True, available=False)
+            return A11yState(
+                enabled=enabled, screen_reader=self.screen_reader_on or None, available=False
+            )
+        self._monitors = [
+            asyncio.create_task(self._watch_session(session)),
+            asyncio.create_task(self._recheck(session)),
+        ]
         return A11yState(enabled=enabled, screen_reader=screen_reader, available=True)
 
     def _on_message(self, msg: Message) -> None:
@@ -233,18 +269,46 @@ class A11yBus:
             return
         changed, invalidated = msg.body[1], msg.body[2]
         if _SCREEN_READER in invalidated:  # value unknown: fail closed
-            self._trip("invalidated")
+            self._latch(_ON, "invalidated")
         elif isinstance(changed, dict) and _SCREEN_READER in changed:
             value = getattr(changed[_SCREEN_READER], "value", None)
             if value is True:
-                self._trip("turned on")
+                self._latch(_ON, "turned on")
 
-    def _trip(self, why: str) -> None:
+    async def _watch_session(self, session: BusConnection) -> None:
+        """Fail closed when the connection carrying the subscription goes away."""
+        try:
+            await session.wait_for_disconnect()
+        except Exception:  # a connection error is as blind as a clean hang-up
+            _LOG.warning("session bus connection failed", exc_info=True)
+        self._latch(_LOST, "session bus connection lost")
+
+    async def _recheck(self, session: BusConnection) -> None:
+        """Re-read ``ScreenReaderEnabled`` (``Properties.Get`` only) at a fixed interval."""
+        while True:
+            await self._sleep(self._recheck_interval_s)
+            try:
+                value = await self._read_status(session, _SCREEN_READER)
+            except Exception:  # timeout or lost connection
+                value = None
+            if value is True:
+                self._latch(_ON, "on (re-read)")
+                return
+            if value is None:  # unreadable: the tripwire cannot see any more
+                self._latch(_LOST, "re-read failed")
+                return
+
+    def _latch(self, kind: str, why: str) -> None:
         """Latch, drop every connection (synchronously, so nothing more is sent), then notify."""
-        if self._screen_reader_on:
+        if self._latched is not None:
             return
-        self._screen_reader_on = True
-        _LOG.warning("ScreenReaderEnabled is %s: all AT-SPI traffic stopped", why)
+        self._latched = kind
+        _LOG.warning("a11y tripwire (%s): %s; all AT-SPI traffic stopped", kind, why)
+        current = asyncio.current_task()
+        for task in self._monitors:
+            if task is not current:
+                task.cancel()
+        self._monitors = []
         for conn in (self._bus, self._session):
             if conn is not None:
                 conn.disconnect()
@@ -302,8 +366,8 @@ class A11yBus:
         """
         if member.startswith(_WRITE_PREFIX):
             raise GlasshandError(ErrorCode.INVALID_ARGS, f"{member} is a write; refused")
-        if self._screen_reader_on:
-            raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "a screen reader is on; AT-SPI is off")
+        if self._latched is not None:
+            raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, f"AT-SPI is off ({self._latched})")
         bus = self._bus
         if bus is None:
             raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "the AT-SPI bus is not available")
@@ -397,6 +461,9 @@ class A11yBus:
 
     async def close(self) -> None:
         """Drop the connections (not the latch). Safe to call twice."""
+        monitors, self._monitors = self._monitors, []
+        for task in monitors:
+            task.cancel()
         bus, session = self._bus, self._session
         self._bus = self._session = None
         for conn in (bus, session):
