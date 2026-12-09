@@ -32,10 +32,10 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Self
 
-from Xlib import X
+from Xlib import X, Xatom, protocol
 from Xlib import display as xdisplay
 from Xlib import error as xerror
-from Xlib.ext import randr
+from Xlib.ext import randr, res
 
 from glasshand.errors import ErrorCode, GlasshandError
 
@@ -49,6 +49,9 @@ _BUTTON_MASK_SHIFT = 8  # Button1Mask is bit 8 of the pointer state mask.
 _MAX_BUTTON = 5
 _MAX_KEYCODE = 255
 _KEYMAP_BYTES = 32
+_XRES_MIN_VERSION = (1, 2)  # XResQueryClientIds appeared in X-Resource 1.2.
+_ACTIVE_WINDOW_SOURCE_PAGER = 2  # EWMH source indication: a pager/tool, not an application.
+_ROOT_DESTINATION_MASK = X.SubstructureRedirectMask | X.SubstructureNotifyMask
 
 
 class XConnectionError(Exception):
@@ -63,6 +66,24 @@ class Geometry:
     y: int
     width: int
     height: int
+
+
+@dataclass(frozen=True, slots=True)
+class RawWindow:
+    """Facts read from one client window; ``geometry`` is in root coordinates.
+
+    Titles are deliberately not part of this record (see ``XConnection.window_title``).
+    ``wm_instance`` and ``wm_class`` are empty when ``WM_CLASS`` is missing. ``net_wm_pid`` is
+    client-set; ``xres_pid`` comes from the X server (X-Resource) and is ``None`` when the
+    server cannot tell.
+    """
+
+    xid: int
+    wm_instance: str
+    wm_class: str
+    net_wm_pid: int | None
+    xres_pid: int | None
+    geometry: Geometry
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +150,7 @@ class XConnection:
         self._closed = False
         self._timed_out = False
         self._randr_first_event: int | None = None
+        self._xres_ok: bool | None = None
 
     @classmethod
     def open(cls, display: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> Self:
@@ -299,6 +321,102 @@ class XConnection:
         return bool(self._display.has_extension("RANDR")) and hasattr(
             self._root, "xrandr_get_monitors"
         )
+
+    # -- windows (EWMH, X-Resource) --------------------------------------------------
+
+    def client_list(self) -> tuple[int, ...]:
+        """The window manager's ``_NET_CLIENT_LIST`` (empty if the WM sets none)."""
+        with self._budget():
+            return self._cardinals(self._root, "_NET_CLIENT_LIST", X.AnyPropertyType)
+
+    def active_window(self) -> int | None:
+        """``_NET_ACTIVE_WINDOW`` of the root, or ``None`` if unset or 0."""
+        with self._budget():
+            values = self._cardinals(self._root, "_NET_ACTIVE_WINDOW", X.AnyPropertyType)
+        return values[0] if values and values[0] else None
+
+    def window_facts(self, xid: int) -> RawWindow | None:
+        """Read class, PIDs and root-relative geometry of ``xid``; ``None`` if it is gone."""
+        with self._budget():
+            try:
+                win = self._display.create_resource_object("window", xid)
+                size = win.get_geometry()
+                origin = self._root.translate_coords(win, 0, 0)
+                wm_class = win.get_wm_class()
+                pids = self._cardinals(win, "_NET_WM_PID", Xatom.CARDINAL)
+            except (xerror.BadWindow, xerror.BadDrawable):
+                return None
+            return RawWindow(
+                xid=xid,
+                wm_instance=str(wm_class[0]) if wm_class else "",
+                wm_class=str(wm_class[1]) if wm_class else "",
+                net_wm_pid=pids[0] if pids else None,
+                xres_pid=self._xres_pid(xid),
+                geometry=Geometry(
+                    x=int(origin.x),
+                    y=int(origin.y),
+                    width=int(size.width),
+                    height=int(size.height),
+                ),
+            )
+
+    def window_title(self, xid: int) -> str | None:
+        """``_NET_WM_NAME``, else ``WM_NAME``; ``None`` if the window has none or is gone.
+
+        Titles are untrusted data and may leak content: only call this for allowed windows.
+        """
+        with self._budget():
+            try:
+                win = self._display.create_resource_object("window", xid)
+                for name in ("_NET_WM_NAME", "WM_NAME"):
+                    prop = win.get_full_property(self._display.get_atom(name), X.AnyPropertyType)
+                    if prop is None:
+                        continue
+                    value = prop.value
+                    if isinstance(value, bytes):
+                        value = value.decode("utf-8" if name == "_NET_WM_NAME" else "latin-1")
+                    return str(value)
+            except (xerror.BadWindow, UnicodeDecodeError):
+                return None
+        return None
+
+    def activate_window(self, xid: int) -> None:
+        """Ask the window manager to activate ``xid`` (``_NET_ACTIVE_WINDOW``, source 2)."""
+        with self._budget():
+            event = protocol.event.ClientMessage(
+                window=self._display.create_resource_object("window", xid),
+                client_type=self._display.get_atom("_NET_ACTIVE_WINDOW"),
+                data=(32, [_ACTIVE_WINDOW_SOURCE_PAGER, X.CurrentTime, 0, 0, 0]),
+            )
+            self._root.send_event(event, event_mask=_ROOT_DESTINATION_MASK)
+            self._display.sync()
+
+    def _cardinals(self, win: Any, atom_name: str, prop_type: int) -> tuple[int, ...]:
+        prop = win.get_full_property(self._display.get_atom(atom_name), prop_type)
+        if prop is None:
+            return ()
+        return tuple(int(v) for v in prop.value)
+
+    def _xres_pid(self, xid: int) -> int | None:
+        """PID the X server derives from the client's socket (``XResQueryClientIds``)."""
+        if self._xres_ok is None:
+            self._xres_ok = False
+            if self._display.has_extension("X-Resource"):
+                version = self._display.res_query_version()
+                self._xres_ok = (
+                    int(version.server_major),
+                    int(version.server_minor),
+                ) >= _XRES_MIN_VERSION
+        if not self._xres_ok:
+            return None
+        try:
+            reply = self._display.res_query_client_ids([(xid, res.LocalClientPIDMask)])
+        except xerror.XError:  # the resource vanished or the server refused: no PID
+            return None
+        for entry in reply.ids:
+            if int(entry.spec.mask) == res.LocalClientPIDMask and entry.value:
+                return int(entry.value[0])
+        return None
 
     # -- time budget -----------------------------------------------------------------
 

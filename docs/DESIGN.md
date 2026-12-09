@@ -82,7 +82,7 @@ All runtime and dev dependencies are pinned with hashes in `uv.lock` (uv chosen 
 | `mcp` (official Python SDK) | stdio server, tool schemas, image content | Reference implementation, tracks the spec; stdio transport only. |
 | `python-xlib` | XTest `fake_input`, EWMH, XI2 events, XGrabKey, RandR, X-Resource | Pure Python (no C build, easy to audit and pin); supports XTEST and XInput2. Wrapped in `x11/connection.py` so its missing type hints stay in one module. |
 | `Pillow` | screenshot (`ImageGrab.grab(xdisplay=...)`, XCB in manylinux wheels), resize, crop, PNG encode | Already needed for resizing; avoids a second capture library (mss). |
-| `dbus-fast` (phase 3) | AT-SPI over D-Bus, async, with per-call timeouts | Wheels on PyPI, asyncio, fast enough for bulk tree reads. `pyatspi` rejected: needs system PyGObject, cannot be pinned with hashes in a venv and uses blocking calls (a frozen app would freeze the bridge). `jeepney` rejected: slower for thousands of calls. |
+| `dbus-fast` | Screen-lock check on the session bus (`org.gnome.ScreenSaver.GetActive`, phase 2); AT-SPI over D-Bus (phase 3). Async, with per-call timeouts | Wheels on PyPI, asyncio, fast enough for bulk tree reads. `pyatspi` rejected: needs system PyGObject, cannot be pinned with hashes in a venv and uses blocking calls (a frozen app would freeze the bridge). `jeepney` rejected: slower for thousands of calls. |
 
 No other runtime dependencies. No `subprocess` except `launch` (§3.6, fixed argv, no shell). No HTTP clients.
 
