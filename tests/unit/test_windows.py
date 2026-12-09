@@ -190,6 +190,14 @@ def test_frame_facts_walks_up_to_the_child_of_the_root() -> None:
     assert frame.extents == (4, 6, 24, 8)
 
 
+def test_frame_facts_reads_gtk_frame_extents() -> None:
+    conn, fake = make()
+    fake.set_prop(10, "_GTK_FRAME_EXTENTS", [26, 26, 23, 29])
+    assert conn.frame_facts(10).gtk_extents == (26, 26, 23, 29)
+    fake.set_prop(10, "_GTK_FRAME_EXTENTS", [1, 2])
+    assert conn.frame_facts(10).gtk_extents is None
+
+
 def test_frame_facts_without_window_manager_is_the_client_itself() -> None:
     conn, _ = make()
     assert conn.frame_facts(10) == RawFrame(Geometry(50, 60, 300, 200), None)
@@ -337,13 +345,14 @@ def test_snapshot_carries_the_frame_and_outer_falls_back_to_the_client() -> None
     track, fake = tracker()
     client = Geometry(100, 100, 200, 200)
     fake.raw = {10: raw(10, client), 20: raw(20, client)}
-    fake.frames = {10: RawFrame(Geometry(96, 70, 208, 234), (4, 4, 30, 4))}
+    fake.frames = {10: RawFrame(Geometry(96, 70, 208, 234), (4, 4, 30, 4), (26, 26, 23, 29))}
     fake.xids = (10, 20)
     framed, bare = track.list_windows(LAYOUT)
     assert framed.geometry == client
     assert framed.frame == Geometry(96, 70, 208, 234)
     assert framed.outer == Geometry(96, 70, 208, 234)
     assert bare.frame == client
+    assert (framed.gtk_extents, bare.gtk_extents) == ((26, 26, 23, 29), None)
     assert WindowSnapshot("w9", 9, framed.info, client, "m1", False).outer == client
 
 

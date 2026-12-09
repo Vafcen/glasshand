@@ -169,11 +169,14 @@ class RawFrame:
     top-level ancestor, the child of the root: the WM frame under a reparenting window
     manager, the client itself without one. ``None`` when it could not be found (window gone,
     walk too deep). ``extents`` is ``_NET_FRAME_EXTENTS`` as (left, right, top, bottom), or
-    ``None`` when the WM does not set it.
+    ``None`` when the WM does not set it. ``gtk_extents`` is ``_GTK_FRAME_EXTENTS`` (left,
+    right, top, bottom): the invisible shadow margin a client-side-decorated GTK window includes
+    in its X window, or ``None`` when absent.
     """
 
     top: Geometry | None
     extents: tuple[int, int, int, int] | None
+    gtk_extents: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -574,10 +577,16 @@ class XConnection:
                 top = self._top_level(win)
             except (xerror.BadWindow, xerror.BadDrawable):
                 return RawFrame(None, None)
-            return RawFrame(top, extents)
+            return RawFrame(top, extents, self._gtk_frame_extents(win))
 
     def _frame_extents(self, win: Any) -> tuple[int, int, int, int] | None:
         values = self._cardinals(win, "_NET_FRAME_EXTENTS", Xatom.CARDINAL)
+        if len(values) != _FRAME_EXTENTS_LEN:
+            return None
+        return (values[0], values[1], values[2], values[3])
+
+    def _gtk_frame_extents(self, win: Any) -> tuple[int, int, int, int] | None:
+        values = self._cardinals(win, "_GTK_FRAME_EXTENTS", Xatom.CARDINAL)
         if len(values) != _FRAME_EXTENTS_LEN:
             return None
         return (values[0], values[1], values[2], values[3])

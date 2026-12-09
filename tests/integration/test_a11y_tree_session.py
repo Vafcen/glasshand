@@ -25,6 +25,9 @@ pytestmark = pytest.mark.integration
 WAIT_S = 15.0
 VIEW_TIMEOUT_S = 5.0
 LIST_ITEMS = 150
+ACCESSIBLE = "org.a11y.atspi.Accessible"
+COMPONENT = "org.a11y.atspi.Component"
+PROPERTIES = "org.freedesktop.DBus.Properties"
 
 
 class SpyBus(A11yBus):
@@ -73,21 +76,54 @@ def walk(node: A11yNode) -> Iterator[A11yNode]:
         yield from walk(child)
 
 
+async def diagnose(bus: SpyBus, window: WindowSnapshot) -> str:
+    """Read-only description of what the bus shows for the window's process (for failures)."""
+    lines: list[str] = []
+    try:
+        apps = await bus.applications()
+        lines.append(f"applications: {apps}")
+        for app in apps:
+            body = await bus.call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                "s",
+                [app.bus_name],
+            )
+            if not body or body[0] != window.info.xres_pid:
+                continue
+            kids = await bus.call(app.bus_name, app.path, ACCESSIBLE, "GetChildren")
+            for dest, path in kids[0]:
+                role = (await bus.call(dest, path, ACCESSIBLE, "GetRoleName"))[0]
+                name = await bus.call(dest, path, PROPERTIES, "Get", "ss", [ACCESSIBLE, "Name"])
+                rect = await bus.call(dest, path, COMPONENT, "GetExtents", "u", [0])
+                lines.append(f"  child {path}: role={role!r} name={name[0]!r} extents={rect}")
+    except Exception as exc:
+        lines.append(f"diagnosis failed: {exc!r}")
+    return "\n".join(lines)
+
+
 async def read_until(
     bus: SpyBus, window: WindowSnapshot, ready: Callable[[A11yTree], bool]
 ) -> A11yTree:
     """Apps register a moment after mapping; read until the tree looks complete."""
     deadline = time.monotonic() + WAIT_S
     last: A11yTree | None = None
+    last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
             last = await read_tree(bus, window, view_timeout_s=VIEW_TIMEOUT_S)
-        except Exception:  # not registered yet
-            last = None
+        except Exception as exc:  # not registered yet
+            last, last_error = None, exc
         if last is not None and last.root is not None and ready(last):
             return last
         await asyncio.sleep(0.25)
-    pytest.fail("the app's tree never became readable")
+    pytest.fail(
+        "the app's tree never became readable\n"
+        f"window: geometry={window.geometry} frame={window.frame} gtk={window.gtk_extents}\n"
+        f"last error: {last_error!r}\nlast tree: {last}\n{await diagnose(bus, window)}"
+    )
 
 
 def has_name_entry(tree: A11yTree) -> bool:

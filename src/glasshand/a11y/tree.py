@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from glasshand.a11y.bus import AppRef
 from glasshand.a11y.ids import ObjectRef
 from glasshand.errors import ErrorCode, GlasshandError
+from glasshand.x11.connection import Geometry
 from glasshand.x11.windows import WindowSnapshot
 
 _LOG = logging.getLogger(__name__)
@@ -286,8 +287,14 @@ async def _find_frame(
     probes = await asyncio.gather(*(_probe_frame(reader, ref) for ref in refs))
     if reader.exhausted:
         return None
-    candidates = [(ref, rect) for ref, rect in probes if rect is not None]
+    frames = [(ref, rect) for ref, is_frame, rect in probes if is_frame]
+    candidates = [(ref, rect) for ref, rect in frames if rect is not None]
     chosen = _match_geometry(candidates, window)
+    if not chosen and len(frames) == 1:
+        # Safe: the application is already tied to the window by the X-Resource PID (the X
+        # server derives it from the socket), so its only top-level frame is this window even
+        # when a toolkit reports extents that disagree (client-side decorations, odd origins).
+        chosen = [frames[0][0]]
     if len(chosen) > 1 and title is not None:
         chosen = await _match_title(reader, chosen, title)
     if len(chosen) != 1:
@@ -297,15 +304,18 @@ async def _find_frame(
 
 async def _probe_frame(
     reader: _Reader, ref: ObjectRef
-) -> tuple[ObjectRef, tuple[int, int, int, int] | None]:
-    """The frame's extents if ``ref`` is a frame-like top level, else ``None``."""
+) -> tuple[ObjectRef, bool, tuple[int, int, int, int] | None]:
+    """``(ref, is a frame-like top level, its screen extents when readable)``."""
     try:
         role = _text(await reader.call(ref[0], ref[1], _ACCESSIBLE, "GetRoleName")).lower()
-        if role not in _FRAME_ROLES:
-            return ref, None
-        return ref, await _read_extents(reader, ref)
     except (_OutOfBudget, GlasshandError):
-        return ref, None
+        return ref, False, None
+    if role not in _FRAME_ROLES:
+        return ref, False, None
+    try:
+        return ref, True, await _read_extents(reader, ref)
+    except (_OutOfBudget, GlasshandError):
+        return ref, True, None
 
 
 def _match_geometry(
@@ -315,9 +325,21 @@ def _match_geometry(
 
     Some toolkits report toplevel positions relative to themselves, so a size-only match is
     accepted when no candidate also matches the position. The client rectangle and the
-    decorated frame are both acceptable.
+    decorated frame are both acceptable, and so is the client rectangle without the invisible
+    shadow margins of a client-side-decorated (GTK) window, ``_GTK_FRAME_EXTENTS``.
     """
     wanted = [window.geometry, window.outer]
+    if window.gtk_extents is not None:
+        left, right, top, bottom = window.gtk_extents
+        g = window.geometry
+        wanted.append(
+            Geometry(
+                g.x + left,
+                g.y + top,
+                max(g.width - left - right, 0),
+                max(g.height - top - bottom, 0),
+            )
+        )
     sized = [
         (ref, rect)
         for ref, rect in candidates

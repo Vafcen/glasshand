@@ -47,7 +47,9 @@ class WindowSnapshot:
 
     ``geometry`` is the client rectangle. ``frame`` is the window manager's decorated
     rectangle (title bar, borders), never smaller than ``geometry``; ``None`` means unknown and
-    ``outer`` then falls back to the client rectangle.
+    ``outer`` then falls back to the client rectangle. ``gtk_extents`` is ``_GTK_FRAME_EXTENTS``
+    (left, right, top, bottom), the invisible shadow margins of a client-side-decorated GTK
+    window, which the X window includes but its accessible frame does not.
     """
 
     id: str
@@ -57,6 +59,7 @@ class WindowSnapshot:
     monitor: str
     active: bool
     frame: Geometry | None = None
+    gtk_extents: tuple[int, int, int, int] | None = None
 
     @property
     def outer(self) -> Geometry:
@@ -147,6 +150,7 @@ class WindowTracker:
             xres_pid=raw.xres_pid,
             net_wm_pid=raw.net_wm_pid,
         )
+        facts = self._conn.frame_facts(raw.xid)
         return WindowSnapshot(
             id=self._id_for(raw.xid),
             xid=raw.xid,
@@ -154,7 +158,8 @@ class WindowTracker:
             geometry=raw.geometry,
             monitor=layout.monitor_of_rect(raw.geometry),
             active=raw.xid == active,
-            frame=frame_rect(raw.geometry, self._conn.frame_facts(raw.xid)),
+            frame=frame_rect(raw.geometry, facts),
+            gtk_extents=facts.gtk_extents,
         )
 
 

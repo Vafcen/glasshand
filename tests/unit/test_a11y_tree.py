@@ -238,9 +238,10 @@ def window(
     geometry: Geometry = GEOMETRY,
     pid: int | None = PID,
     frame: Geometry | None = None,
+    gtk_extents: tuple[int, int, int, int] | None = None,
 ) -> WindowSnapshot:
     info = WindowInfo("keylog", "Keylog", "/usr/bin/python3", pid, pid)
-    return WindowSnapshot("w1", xid, info, geometry, "m1", True, frame)
+    return WindowSnapshot("w1", xid, info, geometry, "m1", True, frame, gtk_extents)
 
 
 def read(bus: FakeBus, win: WindowSnapshot | None = None, **kwargs: Any) -> A11yTree:
@@ -476,10 +477,36 @@ def test_app_without_frames_is_unavailable() -> None:
     assert exc.value.code is ErrorCode.A11Y_UNAVAILABLE
 
 
-def test_no_frame_with_the_window_geometry_is_unavailable() -> None:
+def test_two_frames_none_matching_is_unavailable() -> None:
     with pytest.raises(GlasshandError) as exc:
-        read(FakeBus(keylog()), window(geometry=Geometry(0, 0, 999, 999)))
+        read(two_frames(), window(geometry=Geometry(0, 0, 999, 999)))
     assert exc.value.code is ErrorCode.A11Y_UNAVAILABLE
+
+
+def test_the_only_frame_is_accepted_even_when_extents_disagree() -> None:
+    result = read(FakeBus(keylog()), window(geometry=Geometry(0, 0, 999, 999)))
+    assert (result.root or pytest.fail("no root")).ref == (BUS, "/f")
+
+
+def test_the_only_frame_is_accepted_when_its_extents_are_unreadable() -> None:
+    bus = FakeBus(keylog())
+    bus.fail[("/f", "GetExtents")] = err(ErrorCode.STALE_ID)
+    assert read(bus).root is not None
+
+
+def test_gtk_shadow_margins_are_subtracted_before_comparing() -> None:
+    nodes = keylog()
+    nodes["/g"] = FNode("dialog", "Other", extents=(0, 0, 50, 50), ifaces=("Component",))
+    nodes["/f"].extents = (126, 73, 368, 548)  # 26/26/23/29 margins removed from 420x600
+    bus = FakeBus(nodes)
+    bus.replies[(ROOT, "GetChildren")] = [[(BUS, "/g"), (BUS, "/f")]]
+    with pytest.raises(GlasshandError):  # without the margins nothing matches: two frames
+        read(bus)
+    margins = (26, 26, 23, 29)
+    assert (read(bus, window(gtk_extents=margins)).root or pytest.fail("no root")).ref == (
+        BUS,
+        "/f",
+    )
 
 
 def test_geometry_within_a_few_pixels_matches() -> None:
@@ -695,3 +722,9 @@ def test_helpers_tolerate_odd_values() -> None:
     assert tree_module._short_interfaces(["org.a11y.atspi.Text", 3]) == frozenset({"Text"})
     assert tree_module._same_bus_refs([], BUS) == []
     assert tree_module._prop_int({"ChildCount": Variant("i", 4)}, "ChildCount") == 4
+
+
+def test_a_child_whose_role_cannot_be_read_is_not_a_frame() -> None:
+    bus = two_frames()
+    bus.fail[("/g", "GetRoleName")] = err(ErrorCode.STALE_ID)
+    assert (read(bus).root or pytest.fail("no root")).ref == (BUS, "/f")
