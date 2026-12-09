@@ -13,10 +13,14 @@ and a title of a non-allowed window is never put in a ``Snapshot`` (``title`` is
 """
 
 import math
-import unicodedata
 from dataclasses import dataclass
 
 from PIL import Image, ImageChops
+
+from glasshand.a11y.sanitize import clean
+
+sanitize = clean
+"""The one sanitiser, kept under its historical name for callers of this module."""
 
 PIXEL_THRESHOLD = 24
 """Per-pixel grayscale difference (0-255) above which a pixel counts as changed (noise floor)."""
@@ -52,20 +56,6 @@ class Snapshot:
     """The focused window's title, or ``None`` if it is not allowed or unreadable."""
     window_ids: frozenset[str]
     thumbnail: Thumbnail | None = None
-
-
-def sanitize(text: str, limit: int) -> str:
-    """Make untrusted text safe for one line: no control characters, no quotes, bounded length."""
-    cleaned = "".join(
-        " "
-        if unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in {"Zl", "Zp"}
-        else ch
-        for ch in text
-    )
-    cleaned = " ".join(cleaned.replace('"', "'").split())
-    if len(cleaned) > limit:
-        cleaned = cleaned[: limit - 1].rstrip() + "…"
-    return cleaned
 
 
 def _quote_title(title: str) -> str:
