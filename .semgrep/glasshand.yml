@@ -11,4 +11,18 @@ rules:
     paths:
       include:
         - src/
-    pattern-regex: '(?i)\b(screen-reader-enabled|toolkit-accessibility|ScreenReaderEnabled|gsettings|dconf|orca)\b'
+    pattern-regex: '(?i)\b(screen-reader-enabled|toolkit-accessibility|gsettings|dconf|orca)\b'
+  # ScreenReaderEnabled may appear only in the read-only AT-SPI client, which reads it (and, in
+  # the tripwire, watches it) and has no setter (THREAT_MODEL.md 5.2; same exemption as O1).
+  - id: glasshand-screen-reader-property-outside-bus
+    languages: [python]
+    severity: ERROR
+    message: >-
+      ScreenReaderEnabled may only be read, and only in src/glasshand/a11y/bus.py
+      (THREAT_MODEL.md 5.2, QUALITY.md 4.2).
+    paths:
+      include:
+        - src/
+      exclude:
+        - src/glasshand/a11y/bus.py
+    pattern-regex: '(?i)\bScreenReaderEnabled\b'
