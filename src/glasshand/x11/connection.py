@@ -9,7 +9,8 @@ Safety properties:
 * The keyboard mapping is read-only. There is deliberately no operation that alters the
   keymap, the modifier mapping or the pointer mapping, and a unit test greps this file to
   keep it that way.
-* The display is always named explicitly; ``DISPLAY`` is never consulted.
+* The display is always named explicitly; ``DISPLAY`` is never consulted. Only local
+  displays (``:N``) are accepted and the Unix socket is forced, so no TCP connection is tried.
 * Every ``fake_*`` call is followed by a round trip (``sync``), so the server has processed
   the event when the call returns.
 
@@ -24,6 +25,7 @@ one). Bounded: every request issued after ``open`` (replies, flushes, syncs). No
 available to interrupt); it talks to a local socket, so this only matters for a hung server.
 """
 
+import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -35,6 +37,9 @@ from Xlib import display as xdisplay
 from Xlib import error as xerror
 
 from glasshand.errors import ErrorCode, GlasshandError
+
+_LOCAL_DISPLAY_RE = re.compile(r":[0-9]{1,4}(\.[0-9]{1,2})?")
+"""Only local displays (":N" or ":N.S"); a host part would mean TCP."""
 
 DEFAULT_TIMEOUT_S = 1.0
 """Budget for a single X request (DESIGN.md §6). Callers may only lower it."""
@@ -118,14 +123,16 @@ class XConnection:
         ``display`` is mandatory and never defaults to ``DISPLAY``. ``timeout_s`` is the
         per-request budget; it can only be lowered from the 1 s default.
         """
-        if not display.strip():
-            msg = "an explicit display string is required"
+        if not _LOCAL_DISPLAY_RE.fullmatch(display):
+            msg = f"an explicit local display string like ':99' is required, got {display!r}"
             raise ValueError(msg)
         if not 0 < timeout_s <= DEFAULT_TIMEOUT_S:
             msg = f"timeout_s must be in (0, {DEFAULT_TIMEOUT_S}]"
             raise ValueError(msg)
         try:
-            disp = xdisplay.Display(display)
+            # The "unix" host forces the Unix socket: python-xlib would otherwise fall back to
+            # TCP (an AF_INET socket) when the Unix socket is missing.
+            disp = xdisplay.Display(f"unix{display}")
         except (xerror.DisplayError, OSError) as exc:
             msg = f"cannot open X display {display!r}"
             raise XConnectionError(msg) from exc

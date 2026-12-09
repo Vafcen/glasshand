@@ -67,6 +67,8 @@ def test_motion_is_absolute_and_readable(conn: XConnection) -> None:
     assert (state.x, state.y) == (2000, 1800)
 
 
+# python-xlib does not close its socket when the connection fails; that leak is not ours.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_open_without_xtest_ok_and_bad_display_fails() -> None:
     with pytest.raises(XConnectionError):
         XConnection.open(":98")

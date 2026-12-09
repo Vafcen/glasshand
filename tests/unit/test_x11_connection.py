@@ -95,7 +95,7 @@ def make(display: FakeDisplay | None = None, timeout_s: float = 1.0) -> tuple[XC
 
 
 def test_open_requires_explicit_display() -> None:
-    with pytest.raises(ValueError, match="explicit display"):
+    with pytest.raises(ValueError, match="explicit local display"):
         XConnection.open("  ")
 
 
@@ -135,7 +135,7 @@ def test_open_success_uses_given_display(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr("glasshand.x11.connection.xdisplay.Display", opener)
     with XConnection.open(":99", timeout_s=0.5) as conn:
         assert conn.root_geometry().width == 2560
-    assert seen == [":99"]
+    assert seen == ["unix:99"]
     assert fake.closed == 1
 
 
@@ -282,3 +282,11 @@ def test_only_facade_imports_xlib() -> None:
         and re.search(r"^\s*(from|import)\s+Xlib", path.read_text(encoding="utf-8"), re.M)
     ]
     assert offenders == []
+
+
+@pytest.mark.parametrize(
+    "display", ["localhost:0", "10.0.0.1:0", "tcp/host:0", ":", ":abc", " :0", ":0 "]
+)
+def test_open_rejects_non_local_displays(display: str) -> None:
+    with pytest.raises(ValueError, match="explicit local display"):
+        XConnection.open(display)
