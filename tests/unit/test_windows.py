@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from dbus_fast import Message, MessageType
+from dbus_fast import Message, MessageFlag, MessageType
 from Xlib import X, Xatom
 from Xlib import error as xerror
 from Xlib.ext import res
@@ -411,6 +411,7 @@ def test_ask_screensaver_uses_session_bus_and_disconnects(
 
         async def call(self, message: Message) -> Message:
             seen["call"] = (message.destination, message.path, message.interface, message.member)
+            seen["flags"] = message.flags
             return reply(body=[True])
 
         def disconnect(self) -> None:
@@ -418,6 +419,7 @@ def test_ask_screensaver_uses_session_bus_and_disconnects(
 
     monkeypatch.setattr(windows, "MessageBus", FakeBus)
     assert asyncio.run(windows._ask_screensaver()).body == [True]
+    assert seen["flags"] & MessageFlag.NO_AUTOSTART
     assert seen["call"] == (
         "org.gnome.ScreenSaver",
         "/org/gnome/ScreenSaver",

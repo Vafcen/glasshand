@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from dbus_fast import BusType, Message, MessageType
+from dbus_fast import BusType, Message, MessageFlag, MessageType
 from dbus_fast.aio import MessageBus
 
 from glasshand.errors import ErrorCode, GlasshandError
@@ -143,6 +143,9 @@ async def _ask_screensaver() -> Message:
                 path="/org/gnome/ScreenSaver",
                 interface=_SCREENSAVER_NAME,
                 member="GetActive",
+                # Never let the query start a service: on a non-GNOME session, activation could
+                # launch a GNOME component; an absent service must stay absent.
+                flags=MessageFlag.NO_AUTOSTART,
             )
         )
     finally:
