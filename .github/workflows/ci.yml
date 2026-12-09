@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual run, used to re-run the full CI on main repeatedly to check for flakes.
+  workflow_dispatch:
   schedule:
     # Weekly: full checks plus pip-audit, to catch CVEs published after the last push.
     - cron: "23 5 * * 1"
