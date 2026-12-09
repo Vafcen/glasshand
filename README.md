@@ -24,3 +24,7 @@ Status: **phase 1, design and threat model.** There is no code yet.
 - [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): assets, actors, threats and mitigations.
 - [docs/QUALITY.md](docs/QUALITY.md): tests, CI and branch policy.
 - [docs/PHASES.md](docs/PHASES.md): plan for phases 2 to 4 with acceptance criteria.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

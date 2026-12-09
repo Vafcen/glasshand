@@ -57,7 +57,8 @@ src/puente_x11/
     pointer.py         move, click, scroll, drag
   x11/
     connection.py      typed facade over python-xlib (the only module importing Xlib)
-    windows.py         EWMH: client list, focus, WM_CLASS, PID, geometry, lock state
+    windows.py         EWMH: client list, focus, WM_CLASS, PID (X-Resource), geometry, lock state
+    monitors.py        RandR 1.5 monitor layout, refreshed on screen-change events
     capture.py         screenshots, downscale, crop, masking of non-allowed windows
   a11y/                (phase 3)
     bus.py             AT-SPI bus address + async D-Bus client
@@ -79,7 +80,7 @@ All runtime and dev dependencies are pinned with hashes in `uv.lock` (uv chosen 
 | Dependency | Use | Why this one |
 |---|---|---|
 | `mcp` (official Python SDK) | stdio server, tool schemas, image content | Reference implementation, tracks the spec; stdio transport only. |
-| `python-xlib` | XTest `fake_input`, EWMH, XI2 events, XGrabKey | Pure Python (no C build, easy to audit and pin); supports XTEST and XInput2. Wrapped in `x11/connection.py` so its missing type hints stay in one module. |
+| `python-xlib` | XTest `fake_input`, EWMH, XI2 events, XGrabKey, RandR, X-Resource | Pure Python (no C build, easy to audit and pin); supports XTEST and XInput2. Wrapped in `x11/connection.py` so its missing type hints stay in one module. |
 | `Pillow` | screenshot (`ImageGrab.grab(xdisplay=...)`, XCB in manylinux wheels), resize, crop, PNG encode | Already needed for resizing; avoids a second capture library (mss). |
 | `dbus-fast` (phase 3) | AT-SPI over D-Bus, async, with per-call timeouts | Wheels on PyPI, asyncio, fast enough for bulk tree reads. `pyatspi` rejected: needs system PyGObject, cannot be pinned with hashes in a venv and uses blocking calls (a frozen app would freeze the bridge). `jeepney` rejected: slower for thousands of calls. |
 
@@ -89,7 +90,28 @@ No other runtime dependencies. No `subprocess` except `launch` (§3.6, fixed arg
 
 - **Element ids** (phase 3): short, `e1`, `e2`, ... assigned per view generation. The worker maps id → (AT-SPI bus name, object path). Ids from an older generation are still accepted if the object still exists; otherwise `STALE_ID`.
 - **Window ids**: `w1`, `w2`, ... mapped to X window ids, stable for the life of the window.
-- **Screenshot coordinates**: every screenshot gets an id (`s1`, ...) and a scale. Coordinates in `act` are in the space of a screenshot (`"in": "s3"`, defaults to the last one) and the worker converts them to screen pixels. The agent never does scaling arithmetic.
+- **Screenshot coordinates**: every screenshot gets an id (`s1`, ...) and a scale. Coordinates in `act` are in the space of a screenshot (`"in": "s3"`, defaults to the last one) and the worker converts them to global root-window pixels. The agent never does scaling or monitor-offset arithmetic.
+- **Monitors**: ids `m1`, `m2`, ... from RandR 1.5 (`m1` = primary). X11 has one root window spanning all monitors; global coordinates are root coordinates. Layout re-read on every RandR screen-change event.
+
+### 2.1 Multi-monitor layout (user's desktop)
+
+```
+x=0                                   x=2560
+┌──────────────────────────────────────┐ y=0
+│ m1  DP-0  2560x1440  primary  +0+0   │
+│                                      │
+└──────────────────────────────────────┘ y=1440
+░░░░░░┌──────────────────────────┐░░░░░░
+░dead░│ m2  DP-3  1920x1080      │░dead░  x=315..2235
+░░░░░░│ +315+1440                │░░░░░░
+░░░░░░└──────────────────────────┘░░░░░░ y=2520
+```
+
+- Root window 2560x2520, GNOME scaling 1.0 (one physical pixel = one root pixel; fractional scaling is out of scope until needed).
+- **Dead zones** (root areas on no monitor, here `x<315` or `x≥2235` with `y≥1440`): screenshots render them black; any click/scroll/drag point inside them is rejected with `OFF_SCREEN`.
+- Screenshots default to **one monitor** (the one holding the focused window), never the whole 2560x2520 root: a full-root image wastes tokens on dead zones and a second screen.
+- A screenshot id remembers its monitor and origin, so `[x, y]` in `s` space maps to `monitor origin + crop origin + [x, y] / scale`.
+- Windows spanning two monitors belong to the monitor holding their centre; `windows` prints the monitor id.
 
 ## 3. MCP tools
 
@@ -102,17 +124,17 @@ Token estimates below assume Claude-style counting (~4 chars/token for text; ima
 No parameters. Returns bridge state.
 
 ```
-puente-x11 0.2.0 · screen 1920x1080 · focus w2 "gedit" (allowed) · stopped: no · user active: no · a11y: on
+puente-x11 0.2.0 · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
 ```
-Cost: ~40 tokens.
+Cost: ~60 tokens.
 
 ### 3.2 `windows`
 
 Params: `all` (bool, default false: only allowed apps). Returns one line per window, focus marked with `*`.
 
 ```
-w1 firefox "Docs — Mozilla Firefox" 0,0 1920x1050
-w2* gedit "notes.txt - gedit" 200,120 900x700
+w1 firefox "Docs — Mozilla Firefox" m2 315,1440 1920x1050
+w2* gedit "notes.txt - gedit" m1 200,120 900x700
 w5 [not allowed]
 ```
 Cost: ~15 tokens per window. Non-allowed windows show no title (titles can leak data, e.g. a chat or email subject).
@@ -137,16 +159,17 @@ Phase 2 (no AT-SPI): `view` returns `windows` output plus the focused window tit
 
 | Param | Default | Meaning |
 |---|---|---|
+| `monitor` | monitor of focused window | `m` id |
 | `window` | — | crop to a window (`w` id) |
-| `region` | — | `[x, y, w, h]` in the space of a previous screenshot (`in`) or screen pixels |
+| `region` | — | `[x, y, w, h]` in the space of a previous screenshot (`in`) or global root pixels |
 | `max_side` | 1024 | longest side after downscale, 256–1568 |
 | `gray` | false | grayscale (smaller bytes, same tokens) |
 
-Returns one PNG image and one text line: `s4 1024x576 scale=0.533 from 0,0 1920x1080`. PNG over JPEG: tokens depend on pixels, not bytes, and PNG keeps UI text crisp.
+Returns one PNG image and one text line: `s4 m1 1024x576 scale=0.4 from 0,0 2560x1440`. PNG over JPEG: tokens depend on pixels, not bytes, and PNG keeps UI text crisp.
 
 Non-allowed windows are **masked** (filled black, labelled `[not allowed]`) in full-screen captures; requesting a non-allowed window returns `APP_NOT_ALLOWED`.
 
-Cost: 1024×576 ≈ 790 tokens; `max_side=512` ≈ 200; a 400×300 region ≈ 160. Full-screen 1920×1080 is never sent unscaled.
+Cost: 1024×576 ≈ 790 tokens; `max_side=512` ≈ 200; a 400×300 region ≈ 160. A monitor is never sent unscaled (m1 at 2560×1440 would be ≈ 4,900 tokens).
 
 ### 3.5 `act`
 
@@ -241,6 +264,7 @@ Every error is one line: `error <CODE>: <short message>` (+ step index inside `a
 | `FORBIDDEN_KEY` | chord in the deny list |
 | `FOCUS_CHANGED` | focus moved during the step |
 | `STALE_ID` | element or window no longer exists |
+| `OFF_SCREEN` | point is outside every monitor (dead zone or beyond the root) |
 | `UNMAPPABLE_CHAR` | character not typeable without remapping |
 | `RATE_LIMITED` | rate limit hit; includes retry-after ms |
 | `TIMEOUT` | operation exceeded its budget |
@@ -269,10 +293,12 @@ On GNOME 46 the AT-SPI bus (`at-spi-bus-launcher`) runs in every session regardl
 - GTK4 and Qt6 apps register by default.
 - GTK3, Firefox and Chromium-based apps register when `org.a11y.Status.IsEnabled` is true, or when started with the right environment.
 
+On the user's desktop read-only checks show `IsEnabled=true` and `ScreenReaderEnabled=false` already, so every allowlisted app (gedit, gnome-text-editor, Firefox) is exposed without any change.
+
 Strategy (chosen):
-1. **Read only** at startup: get the bus address via `org.a11y.Bus.GetAddress`, read `IsEnabled` and `ScreenReaderEnabled`, and use whatever apps are already exposed. Never changes either property.
+1. **Read only** at startup: get the bus address via `org.a11y.Bus.GetAddress`, read `IsEnabled` and `ScreenReaderEnabled`, and use whatever apps are already exposed. **The bridge never writes either property**, and there is no option to do so. If `IsEnabled` is false, the bridge logs it and relies on step 2 only.
 2. **Per-app environment** for apps started through `launch`: `NO_AT_BRIDGE` removed from the environment; `GNOME_ACCESSIBILITY=1`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, `ACCESSIBILITY_ENABLED=1` (Chromium/Electron also get `--force-renderer-accessibility` if listed in their argv in config). This affects only that process.
-3. Setting `IsEnabled=true` session-wide is **off by default** and gated behind a config flag that is only to be enabled after the manual Xephyr test in QUALITY.md §6 passes (see Pending decisions). Even then it is never touched together with `ScreenReaderEnabled`, and the bridge never starts or stops Orca.
+3. The bridge never starts or stops Orca.
 4. The tree of `gnome-shell` itself is excluded from reads (its a11y paths are part of the original crash surface, and its UI is not an agent target).
 5. If an app is not on the bus: `A11Y_UNAVAILABLE`, and the agent falls back to `screenshot` + coordinates.
 
@@ -282,15 +308,43 @@ Token buckets in the worker: 10 `act` calls/s (burst 20), 50 steps per batch, 30
 
 ## 9. Configuration
 
-`~/.config/puente-x11/config.toml`, must be owned by the user with mode 0600 or the bridge refuses to start. Holds: allowlist (WM_CLASS + executable path), per-app flags (`type_without_a11y`, `launch` argv), hotkey, limits, audit options. The bridge only reads it; no tool can modify it.
+`~/.config/puente-x11/config.toml`, must be owned by the user with mode 0600 or the bridge refuses to start. Holds: allowlist (WM_CLASS + executable path), per-app flags (`type_without_a11y`, `launch` argv), hotkeys, limits. The bridge only reads it; no tool can modify it. Initial allowlist (executable paths are confirmed on the real desktop at install time, e.g. deb vs snap Firefox):
 
-## 10. Pending decisions (need the user)
+```toml
+[hotkeys]
+stop = ["ctrl+alt+shift+Pause", "ctrl+alt+shift+End"]   # both grabbed; start refused only if both fail
 
-1. **Session-wide `IsEnabled`**: keep strategy 1+2 only (safe, but GTK3/Firefox apps not started via `launch` stay invisible), or allow the opt-in flag after the Xephyr test. Useful read-only check on the real desktop (no change): `busctl --user get-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled`.
-2. **Emergency hotkey**: proposed default `Ctrl+Alt+Shift+Pause`, fallback `Ctrl+Alt+Shift+End` on keyboards without Pause. Must not collide with the user's GNOME shortcuts.
-3. **Initial allowlist**: which apps (e.g. gedit/gnome-text-editor, Nautilus, Firefox?) and whether terminals are allowed at all (a terminal is effectively a shell).
-4. **GitHub plan**: branch protection/rulesets and CodeQL on a *private* repo need a paid plan (Pro/Team for protection, GitHub Code Security for CodeQL). If not available: local pre-push hook + self-discipline for branches, Semgrep OSS instead of CodeQL (QUALITY.md §3).
-5. **Audit of typed text**: default logs only length and character classes; logging the actual text (minus sensitive fields) is opt-in.
-6. **Target MCP clients**: Claude Code assumed; other clients may have different image limits.
-7. **Monitors/HiDPI**: number of monitors and GNOME scaling factor on the real desktop.
-8. **License** for the repo.
+[apps.gedit]
+wm_class = "gedit"
+exe = "/usr/bin/gedit"
+launch = ["/usr/bin/gedit"]
+
+[apps.text-editor]
+wm_class = "gnome-text-editor"
+exe = "/usr/bin/gnome-text-editor"
+launch = ["/usr/bin/gnome-text-editor"]
+
+[apps.firefox]
+wm_class = "firefox"
+exe = "/usr/lib/firefox/firefox"
+launch = ["/usr/bin/firefox"]
+```
+
+Nautilus and terminals are not allowed.
+
+## 10. Decisions
+
+Resolved with the user (2026-12-08):
+
+1. **AT-SPI**: `IsEnabled=true` and `ScreenReaderEnabled=false` already on the real desktop; strategy 1+2 in §7 only. No session-wide opt-in; the bridge never writes either property.
+2. **Emergency hotkey**: `Ctrl+Alt+Shift+Pause`, fallback `Ctrl+Alt+Shift+End` (both grabbed).
+3. **Initial allowlist**: gedit, gnome-text-editor, Firefox. Nautilus and terminals not allowed.
+4. **GitHub**: Pro plan; the user enables branch protection on `main`. CodeQL unavailable → Semgrep OSS in CI.
+5. **Audit of typed text**: length and character classes only; no option to log text.
+6. **MCP client**: Claude Code.
+7. **Monitors**: two, DP-0 2560x1440 primary at +0+0 and DP-3 1920x1080 at +315+1440, scaling 1.0 (§2.1).
+8. **License**: MIT (`LICENSE`).
+
+## 11. Pending decisions
+
+None at the end of phase 1.

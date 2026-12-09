@@ -35,7 +35,7 @@ S1 MCP stdio (tool inputs from agent) · S2 X11 connection (XTest, screenshots, 
 
 | Threat | Surface | Example | Main mitigations (§5) |
 |---|---|---|---|
-| **S**poofing | S3 | On-screen content or a fake window imitating an allowed app or a dialog | Allowlist checks WM_CLASS **and** `/proc/<_NET_WM_PID>/exe`; ids resolve to real objects, not names |
+| **S**poofing | S3 | On-screen content or a fake window imitating an allowed app or a dialog | Allowlist checks WM_CLASS **and** the executable of the client's real PID (X-Resource extension, server-side; `_NET_WM_PID` is client-set and spoofable); ids resolve to real objects, not names |
 | **S**poofing | S1 | Injected text forging tree lines/ids | Sanitised view, untrusted-data header (§5.6) |
 | **T**ampering | S2 | Stuck keys, altered keymap | Guardian + journal, no keymap remap (§5.1) |
 | **T**ampering | S3/A2 | Writing a11y gsettings, toggling Orca | Never-write rule, tests, D-Bus monitor (§5.2) |
@@ -70,15 +70,15 @@ Guarantees and mitigations:
 Threats: the bridge (or a dependency) writes `org.gnome.desktop.a11y.applications screen-reader-enabled`, `org.gnome.desktop.interface toolkit-accessibility` or any a11y key; sets `org.a11y.Status.ScreenReaderEnabled`; launches or kills Orca; heavy AT-SPI traffic into gnome-shell.
 
 Mitigations:
-1. **Never-write rule**: no code path writes gsettings/dconf; no `Gio.Settings`, no `gsettings`/`dconf` subprocesses; `ScreenReaderEnabled` is never set; Orca never started or stopped. AT-SPI is used read-mostly via the strategy in DESIGN.md §7 (read existing state + per-app env for launched apps; session-wide `IsEnabled` only as explicit opt-in after manual testing).
-2. **Static guard test**: CI fails if the source contains `screen-reader-enabled`, `toolkit-accessibility`, `ScreenReaderEnabled`, `gsettings`, `dconf`, `orca` (allowlist only in tests/docs), or imports `gi`.
-3. **Dynamic guard test**: integration tests run in an isolated D-Bus session with its own dconf directory; a `dbus-monitor` captures traffic; tests assert no `ca.desrt.dconf.Writer` calls, no `org.a11y.Status` property sets of `ScreenReaderEnabled`, a11y gsettings snapshot identical before/after, and no `orca` process.
-4. **Runtime tripwire**: the guardian reads `ScreenReaderEnabled` at startup and every 5 s. If it flips while the bridge runs (by anyone), the bridge stops all AT-SPI traffic, logs it and reports `A11Y_UNAVAILABLE` (it does not try to revert anything).
+1. **Never-write rule**: no code path writes gsettings/dconf; no `Gio.Settings`, no `gsettings`/`dconf` subprocesses; `ScreenReaderEnabled` is never set; Orca never started or stopped. `IsEnabled` is never set either. AT-SPI is used read-mostly via the strategy in DESIGN.md §7 (read existing state + per-app env for launched apps); there is no option to change session-wide a11y state.
+2. **Static guard test**: CI fails if the source contains `screen-reader-enabled`, `toolkit-accessibility`, `gsettings`, `dconf`, `orca`, or imports `gi`. `ScreenReaderEnabled` and `IsEnabled` may appear only in `a11y/bus.py`, and a test asserts that module issues no D-Bus property `Set`.
+3. **Dynamic guard test**: integration tests run in an isolated D-Bus session with its own dconf directory; a `dbus-monitor` captures traffic; tests assert no `ca.desrt.dconf.Writer` calls, no `org.a11y.Status` property sets at all (`ScreenReaderEnabled` or `IsEnabled`), a11y gsettings snapshot identical before/after, and no `orca` process.
+4. **Runtime tripwire**: the guardian reads `ScreenReaderEnabled` (and `IsEnabled`) at startup and every 5 s. If it flips while the bridge runs (by anyone), the bridge stops all AT-SPI traffic, logs it and reports `A11Y_UNAVAILABLE` (it does not try to revert anything).
 5. gnome-shell's own tree is never read; per-call timeouts and node caps bound load on apps.
 
 ### 5.3 Emergency stop — A1, A5
 
-1. **Global hotkey** grabbed by the guardian on the root window (with NumLock/CapsLock variants). If the grab fails (BadAccess) the bridge refuses to start: no hotkey, no bridge.
+1. **Global hotkeys** `Ctrl+Alt+Shift+Pause` and fallback `Ctrl+Alt+Shift+End`, both grabbed by the guardian on the root window (with NumLock/CapsLock variants). If both grabs fail (BadAccess) the bridge refuses to start: no hotkey, no bridge. A single failure is logged and shown in `status`.
 2. **Stop file** `$XDG_RUNTIME_DIR/puente-x11/STOP`, checked by the worker before every step and by the guardian every 200 ms (`puente-x11 stop` creates it).
 3. Effect: guardian releases everything, worker refuses all actions with `STOPPED`. Clearing requires removing the file **and** restarting the bridge; no tool can clear it.
 4. **User priority**: any physical input (XI2 raw events from non-XTEST devices, only type/device read) pauses actions for 3 s (`USER_ACTIVE`); typing in progress aborts at the next chunk.
@@ -90,7 +90,7 @@ Detection, any match = sensitive:
 1. AT-SPI role `PASSWORD_TEXT` (GTK3/GTK4 password entries, Firefox/Chromium `input type=password`).
 2. Name/label/description of the field or its labelling element matching `password|passphrase|contraseña|clave|PIN|OTP|2FA|token|secret` (case-insensitive, multilingual list in config).
 3. Sensitive windows by WM_CLASS/executable: `gcr-prompter` (keyring), polkit agents, `pinentry*`, `ssh-askpass`, password managers (KeePassXC, Bitwarden, 1Password), and gnome-shell modal dialogs (polkit/keyring prompts are shell modals: typing while gnome-shell holds a modal grab is refused).
-4. Terminals (role `TERMINAL`): the last visible lines are read via the Text interface; a prompt matching `(password|passphrase|contraseña)[^\n]*:\s*$` blocks typing.
+4. Terminals are not in the allowlist; as defence in depth, if one is ever added, for role `TERMINAL` the last visible lines are read via the Text interface; a prompt matching `(password|passphrase|contraseña)[^\n]*:\s*$` blocks typing.
 5. Lock screen active → all input and screenshots refused.
 
 Policy:
@@ -101,10 +101,10 @@ Policy:
 
 ### 5.5 Application allowlist and dangerous actions — A4, A5
 
-1. **Default deny.** Allowed = WM_CLASS match **and** executable path match (`/proc/<pid>/exe`, from `_NET_WM_PID`; missing PID → not allowed).
-2. Checked for: the focused window before `type`/`key`, the window under the target point before `click`/`scroll`/`drag` (both ends), the window of any element id, `focus` targets, `screenshot` windows.
+1. **Default deny.** Allowed = WM_CLASS match **and** executable path match (`/proc/<pid>/exe`, PID from the X-Resource extension `XResQueryClientIds`, which the X server derives from the socket peer; if it is missing or disagrees with `_NET_WM_PID` → not allowed). Initial allowlist: gedit, gnome-text-editor, Firefox (DESIGN.md §9). Nautilus (file deletion, launching files) and terminals (equivalent to a shell) are excluded.
+2. Checked for: the focused window before `type`/`key`, the window under the target point before `click`/`scroll`/`drag` (both ends; points in dead zones between monitors → `OFF_SCREEN`), the window of any element id, `focus` targets, `screenshot` windows.
 3. Full-screen screenshots mask non-allowed windows; `windows` hides their titles.
-4. **Forbidden chords** (config can only add): Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1–F12, Alt+SysRq combos, Super+L, Alt+F2 (run dialog), Ctrl+Alt+T (terminal), Super (alone, opens overview with search-and-run), the emergency hotkey.
+4. **Forbidden chords** (config can only add): Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1–F12, Alt+SysRq combos, Super+L, Alt+F2 (run dialog), Ctrl+Alt+T (terminal), Super (alone, opens overview with search-and-run), both emergency hotkeys.
 5. `launch` runs only argv from config; no agent-supplied arguments, no shell, environment reduced to a fixed set.
 6. No clipboard tool, no file tool, no shell tool. The bridge does not widen what the agent can reach beyond allowed GUIs.
 
@@ -116,13 +116,13 @@ The agent will read hostile text. The bridge cannot make the agent immune, so it
 3. No exfiltration channel inside the bridge (no network, no clipboard, no file writes).
 4. Rate limits and the runaway brake bound damage of a hijacked loop; the user-activity pause and hotkey let the user intervene.
 5. Audit log makes hijacks visible after the fact.
-Residual risk: inside an allowed app (e.g. a browser) a steered agent can still do harm (send mail, submit forms). Mitigation is the user's choice of allowlist and supervising the agent; documented as accepted.
+Residual risk: inside an allowed app (Firefox especially) a steered agent can still do harm (send mail, submit forms, download files). Mitigation is the user's choice of allowlist and supervising the agent; documented as accepted.
 
 ### 5.7 Audit log without secrets — A6
 
 - `$XDG_STATE_HOME/puente-x11/audit.jsonl`, mode 0600, rotated at 10 MB × 5.
 - One line per tool call and per step: timestamp, tool, step type, target (`w`/`e` id, WM_CLASS, role), coordinates, key chord names, result code, duration.
-- `type` logs only length and character classes (e.g. `{"len": 12, "classes": "lower,digit"}`), never text or hashes (short-text hashes are brute-forceable). Opt-in full-text logging still excludes sensitive targets.
+- `type` logs only length and character classes (e.g. `{"len": 12, "classes": "lower,digit"}`), never text or hashes (short-text hashes are brute-forceable). There is no option to log typed text.
 - Never logged: screenshots, field values, window titles of non-allowed apps, clipboard, environment.
 - Stops, guardian forced releases, tripwires and policy denials are logged with level `security`.
 

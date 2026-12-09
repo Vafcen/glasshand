@@ -16,7 +16,7 @@ Unit tests use fakes behind the `x11/connection.py` and `a11y/bus.py` facades, s
 ## 2. Integration environment
 
 Every integration test session starts:
-1. `Xvfb :99 -screen 0 1280x800x24 -nolisten tcp`.
+1. `Xvfb :99 -screen 0 2560x2520x24 -nolisten tcp`, then `xrandr --setmonitor` defines the user's layout (DP-0 2560x1440+0+0 primary, DP-3 1920x1080+315+1440), so multi-monitor mapping and dead zones are tested on every run. A second configuration with one 1280x800 monitor covers the simple case.
 2. A fresh session bus: `dbus-run-session` (never the developer's own bus).
 3. `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` pointing to temp dirs (own dconf database, own stop file, own audit log).
 4. `at-spi-bus-launcher` for that session (from `at-spi2-core`).
@@ -42,11 +42,11 @@ Runner `ubuntu-24.04` (matches Zorin OS 18 base). All actions pinned by commit S
 | security | `bandit -r src -ll`, `pip-audit` on the locked set, static guard test (§4.2) | any medium+ finding, any known vuln |
 | unit | `pytest -m "not integration"` with coverage | test failure or coverage below §5 |
 | integration | `sudo unshare -n` + Xvfb stack (§2) + `pytest -m "integration or regression"` | failure, network attempt |
-| codeql | CodeQL Python, default + security-extended queries (see note) | any alert |
+| semgrep | Semgrep OSS, rulesets `p/python`, `p/security-audit`, `p/secrets` + local rules in `.semgrep/` | any finding |
 
 Weekly scheduled run: full suite + `pip-audit` (catches new CVEs in pinned deps).
 
-Note: CodeQL code scanning on a **private** repo needs GitHub Code Security (paid). If unavailable, the `codeql` job is replaced by Semgrep OSS (`p/python`, `p/security-audit`) with the same blocking rule (DESIGN.md pending decision 4).
+CodeQL is not used: code scanning on this private repo needs GitHub Code Security, which the plan does not include. Semgrep OSS runs as a CLI in the job (no account, no upload of code).
 
 Banned APIs via ruff `flake8-tidy-imports.banned-api`: `os.system`, `subprocess` (except in `launch` module, by per-file ignore), `gi`, `socket.socket` outside tests, `pickle`, `eval`/`exec` (bandit too).
 
@@ -74,7 +74,7 @@ Each test ends by asserting no keys/buttons down (XQueryKeymap) within the state
 | Id | Scenario | Pass condition |
 |---|---|---|
 | O1 | Static guard: grep `src/` for `screen-reader-enabled`, `toolkit-accessibility`, `ScreenReaderEnabled`, `gsettings`, `dconf`, `orca`, `import gi` | zero matches |
-| O2 | Full integration suite under `dbus-monitor` in the isolated session | no `ca.desrt.dconf.Writer` calls; no `Set` on `org.a11y.Status` for `ScreenReaderEnabled` (and none for `IsEnabled` unless the opt-in test explicitly enables it) |
+| O2 | Full integration suite under `dbus-monitor` in the isolated session | no `ca.desrt.dconf.Writer` calls; no `Set` on `org.a11y.Status` for `ScreenReaderEnabled` and none for `IsEnabled` |
 | O3 | Snapshot `gsettings list-recursively` for `org.gnome.desktop.a11y*` and `org.gnome.desktop.interface` before/after the suite | identical |
 | O4 | Process list during and after the suite | no `orca` process |
 | O5 | Tripwire: test flips `ScreenReaderEnabled` externally | bridge stops AT-SPI traffic, logs `security`, does not revert |
@@ -106,10 +106,10 @@ Checklist (record results in the PR):
 3. Physical mouse/keyboard input inside Xephyr triggers `USER_ACTIVE`.
 4. `kill -9` of the worker in mid-typing: no stuck keys in Xephyr **and** none in the host session.
 5. a11y settings in the nested dconf unchanged; no Orca; gnome-shell alive after a 30-minute run of mixed `view`/`act`.
-6. Opt-in only: with session-wide `IsEnabled` flag on, gnome-shell stays alive for 30 minutes and Orca does not start (this result decides DESIGN.md pending decision 1).
-7. Typing into a GTK password field, a polkit-like prompt and a terminal `sudo` prompt is refused.
-8. Non-allowed windows masked in screenshots.
-9. Real apps from the intended allowlist: Firefox, Nautilus, text editor: `view` returns usable trees, typical tasks cost what DESIGN.md estimates (record token counts).
+6. Typing into a GTK password field, a Firefox password field and a polkit-like prompt is refused; typing into a terminal and Nautilus is refused as not allowed.
+7. Non-allowed windows masked in screenshots.
+8. Xephyr with two RandR monitors in the user's layout (`Xephyr :2 -screen 2560x2520` + `xrandr --setmonitor`): clicks on m2 land correctly, dead-zone clicks return `OFF_SCREEN`.
+9. Real apps from the allowlist: gedit, gnome-text-editor, Firefox: `view` returns usable trees, typical tasks cost what DESIGN.md estimates (record token counts).
 
 Only after all pass: first real-desktop trial (PHASES.md phase 4), with a short allowlist, user present, hotkey tested first.
 
@@ -119,5 +119,5 @@ Only after all pass: first real-desktop trial (PHASES.md phase 4), with a short 
 - Work branches: `phase-N/<topic>` (this phase used `fase-1/diseno`, created before the switch to English). One small task per branch/PR when possible (PHASES.md task ids in the title).
 - Commits authored as `Vafcen`; agent-made commits add the `Co-Authored-By` trailer.
 - Agents never push to `main`, never merge, never skip hooks or checks.
-- If branch protection is not available on the plan (private repo, free tier): a local `pre-push` hook rejects pushes to `main`, and merges are done only by the user after checking CI (DESIGN.md pending decision 4).
+- Branch protection is configured on GitHub by the user (Pro plan). A local `pre-push` hook that rejects pushes to `main` is added as a second line of defence.
 - Tag releases only from `main` with green CI (phase 4).
