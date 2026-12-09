@@ -1,4 +1,4 @@
-# puente-x11: quality, tests and CI
+# glasshand: quality, tests and CI
 
 Rule zero: **nothing reaches `main` without green CI**, and nothing runs on the real desktop before passing the manual nested-session checklist (§6).
 
@@ -62,7 +62,7 @@ Each test ends by asserting no keys/buttons down (XQueryKeymap) within the state
 | K2 | SIGTERM to worker while typing 500 chars | released ≤ 200 ms |
 | K3 | SIGKILL to worker right after a key-down (test hook pauses there) | guardian releases ≤ 200 ms |
 | K4 | SIGSTOP worker after key-down | guardian releases ≤ `max_hold_ms` + 200 ms, worker restarted |
-| K5 | SIGKILL guardian and worker together after a key-down | next start (and `puente-x11 release`) releases from the tmpfs journal |
+| K5 | SIGKILL guardian and worker together after a key-down | next start (and `glasshand release`) releases from the tmpfs journal |
 | K6 | Guardian killed alone | worker releases and exits ≤ 200 ms |
 | K7 | Drag interrupted by exception | button 1 up |
 | K8 | Property-based: random batches of steps with random injected faults/signals (hypothesis) | invariant holds after every example |
@@ -102,7 +102,7 @@ env -i HOME=$HOME PATH=$PATH DISPLAY=:2 \
 
 Checklist (record results in the PR):
 1. Bridge starts; hotkey grab succeeds inside Xephyr; `status` correct.
-2. Emergency hotkey and `puente-x11 stop` both stop within 200 ms; actions refused afterwards.
+2. Emergency hotkey and `glasshand stop` both stop within 200 ms; actions refused afterwards.
 3. Physical mouse/keyboard input inside Xephyr triggers `USER_ACTIVE`.
 4. `kill -9` of the worker in mid-typing: no stuck keys in Xephyr **and** none in the host session.
 5. a11y settings in the nested dconf unchanged; no Orca; gnome-shell alive after a 30-minute run of mixed `view`/`act`.

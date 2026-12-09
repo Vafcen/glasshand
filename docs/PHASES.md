@@ -1,4 +1,4 @@
-# puente-x11: phases 2 to 4
+# glasshand: phases 2 to 4
 
 Each task is small enough for one agent session and one PR. "Model" is the suggested agent: **Haiku** for mechanical work with a clear spec, **Sonnet** for logic, **Opus review** where a mistake could repeat a historical failure (the task is still implemented by Sonnet; Opus reviews the PR). Every task's done-definition includes: CI green, tests for the new code, coverage thresholds kept (QUALITY.md §5).
 
@@ -8,7 +8,7 @@ Goal: `status`, `windows`, `screenshot`, `act` (no element ids) and `launch` wor
 
 | Id | Task | Model | Acceptance |
 |---|---|---|---|
-| P2-01 | Project scaffold: `pyproject.toml`, `src/puente_x11`, uv lock with hashes, ruff/mypy/pytest config | Haiku | `uv sync --locked` and `pytest` pass on empty suite; `mypy --strict` clean |
+| P2-01 | Project scaffold: `pyproject.toml`, `src/glasshand`, uv lock with hashes, ruff/mypy/pytest config | Haiku | `uv sync --locked` and `pytest` pass on empty suite; `mypy --strict` clean |
 | P2-02 | CI workflow: lint, types, security, unit jobs; actions pinned by SHA | Haiku | all jobs run on a PR and block on failure |
 | P2-03 | CI integration job: Xvfb + dbus-run-session + openbox + `unshare -n`; smoke test opens an X connection | Sonnet | job green; a test calling `socket.create_connection(("1.1.1.1", 53))` fails inside it |
 | P2-04 | `errors.py` and error line formatting | Haiku | every code in DESIGN.md §6 present; unit tests for formatting |
@@ -19,7 +19,7 @@ Goal: `status`, `windows`, `screenshot`, `act` (no element ids) and `launch` wor
 | P2-09 | `guardian/journal.py`: DOWN/UP protocol over socketpair + tmpfs mirror | Sonnet, Opus review | unit tests incl. partial writes and EOF; mirror updated before ack |
 | P2-10 | `guardian/supervisor.py`: fork/exec, stdio handover, waitpid, signal forwarding, release-on-exit, max-hold watchdog, restart limit | Sonnet, Opus review | K3, K4, K6, K10 pass |
 | P2-11 | `input/keyboard.py`: chord and text with paired release, journaled, chunked focus re-check | Sonnet, Opus review | K1, K2, K8 pass; keylog app sees exact text; FOCUS_CHANGED test with `focus_thief.py` |
-| P2-12 | Startup cleanup and `puente-x11 release` CLI | Sonnet | K5 passes |
+| P2-12 | Startup cleanup and `glasshand release` CLI | Sonnet | K5 passes |
 | P2-13 | `input/pointer.py`: move, click, double, right, scroll, drag with `finally` release | Sonnet | K7 passes; keylog app records clicks at expected coords (±1 px) |
 | P2-14 | `x11/windows.py`: EWMH client list, active window, WM_CLASS, PID via X-Resource → exe, geometry, screensaver state | Sonnet | integration tests with two test apps; SCREEN_LOCKED via fake ScreenSaver service on the test bus |
 | P2-15 | `security/policy.py`: allowlist (class + exe), forbidden chords, sensitive window classes | Sonnet | table-driven unit tests for every rule in THREAT_MODEL.md §5.4–5.5 |
@@ -32,7 +32,7 @@ Goal: `status`, `windows`, `screenshot`, `act` (no element ids) and `launch` wor
 | P2-21 | `server/app.py`: MCP tools `status`, `windows`, `screenshot`, `act`, `launch` (phase-2 forms) | Sonnet | MCP end-to-end test over stdio; total tool schema size ≤ 700 tokens (counted with a tokenizer approximation in a test) |
 | P2-22 | Phase-2 change summary (focus/title/pixel-diff region) | Sonnet | returns ≤ 40 tokens for a typical step in test |
 | P2-23 | Static guard test O1 and dbus-monitor fixture O2–O4 (run from phase 2 on) | Sonnet | tests in place and green |
-| P2-24 | README: install, MCP client config, recovery (`puente-x11 release` from TTY/SSH) | Haiku | reviewed by user |
+| P2-24 | README: install, MCP client config, recovery (`glasshand release` from TTY/SSH) | Haiku | reviewed by user |
 
 **Phase 2 exit criteria** (all measurable):
 - All K-tests and O1–O4 green in CI for 10 consecutive runs (no flakes).

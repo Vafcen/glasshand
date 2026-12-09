@@ -1,4 +1,4 @@
-# puente-x11
+# glasshand
 
 A local, secure bridge that lets an AI agent operate a Linux desktop running X11: screenshots, clicks, keyboard, and reading the UI through accessibility.
 

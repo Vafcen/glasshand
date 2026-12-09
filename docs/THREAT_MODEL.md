@@ -1,4 +1,4 @@
-# puente-x11: threat model
+# glasshand: threat model
 
 Method: STRIDE per surface, plus the two historical failures as first-class "safety" threats. Architecture and names refer to [DESIGN.md](DESIGN.md).
 
@@ -29,7 +29,7 @@ Key assumption: X11 has no isolation between clients. The bridge cannot be safer
 
 ## 3. Surfaces
 
-S1 MCP stdio (tool inputs from agent) · S2 X11 connection (XTest, screenshots, EWMH, XGrabKey, XI2) · S3 session D-Bus and AT-SPI bus · S4 config file · S5 stop file and `$XDG_RUNTIME_DIR/puente-x11/` · S6 audit log · S7 child processes from `launch` · S8 dependencies and CI.
+S1 MCP stdio (tool inputs from agent) · S2 X11 connection (XTest, screenshots, EWMH, XGrabKey, XI2) · S3 session D-Bus and AT-SPI bus · S4 config file · S5 stop file and `$XDG_RUNTIME_DIR/glasshand/` · S6 audit log · S7 child processes from `launch` · S8 dependencies and CI.
 
 ## 4. STRIDE summary
 
@@ -58,12 +58,12 @@ Guarantees and mitigations:
 2. **Paired release in code**: every press goes through one context manager that releases in reverse order in `finally`; modifiers last. Signal handlers in the worker raise into the main loop so `finally` runs.
 3. **Journal before action**: the worker sends `DOWN <keycode>` to the guardian and waits for the ack *before* calling XTest; sends `UP` after. The guardian therefore always knows a superset of held keys.
 4. **Guardian releases** on: worker exit of any kind (waitpid), journal socket EOF, emergency stop, any key held > `max_hold_ms` (1.5 s, covers freeze/deadlock; the frozen worker is then killed and restarted).
-5. **Double failure**: journal mirrored to tmpfs file; next start or `puente-x11 release` releases listed keys, all modifiers (Shift, Ctrl, Alt, Super, AltGr, both sides) and mouse buttons 1–3. Releasing a key that is not down is harmless.
+5. **Double failure**: journal mirrored to tmpfs file; next start or `glasshand release` releases listed keys, all modifiers (Shift, Ctrl, Alt, Super, AltGr, both sides) and mouse buttons 1–3. Releasing a key that is not down is harmless.
 6. **Startup cleanup**: at every start the guardian runs step 5 before anything else.
 7. **Worker dies if guardian dies** (`PR_SET_PDEATHSIG` + socket EOF), after releasing.
 8. **Never remap the keymap**; unmappable chars are rejected (DESIGN.md §5).
 9. **Foreground only**: input goes only to the focused, allowlisted window, verified before each chunk; no `XSendEvent` to background windows (the old tool's background input is the suspected origin of failure 1).
-10. **Manual recovery** documented in the README of phase 2: from another TTY or SSH, `DISPLAY=:0 puente-x11 release`.
+10. **Manual recovery** documented in the README of phase 2: from another TTY or SSH, `DISPLAY=:0 glasshand release`.
 
 ### 5.2 Accessibility settings and Orca (failure 2) — A1, A2
 
@@ -79,7 +79,7 @@ Mitigations:
 ### 5.3 Emergency stop — A1, A5
 
 1. **Global hotkeys** `Ctrl+Alt+Shift+Pause` and fallback `Ctrl+Alt+Shift+End`, both grabbed by the guardian on the root window (with NumLock/CapsLock variants). If both grabs fail (BadAccess) the bridge refuses to start: no hotkey, no bridge. A single failure is logged and shown in `status`.
-2. **Stop file** `$XDG_RUNTIME_DIR/puente-x11/STOP`, checked by the worker before every step and by the guardian every 200 ms (`puente-x11 stop` creates it).
+2. **Stop file** `$XDG_RUNTIME_DIR/glasshand/STOP`, checked by the worker before every step and by the guardian every 200 ms (`glasshand stop` creates it).
 3. Effect: guardian releases everything, worker refuses all actions with `STOPPED`. Clearing requires removing the file **and** restarting the bridge; no tool can clear it.
 4. **User priority**: any physical input (XI2 raw events from non-XTEST devices, only type/device read) pauses actions for 3 s (`USER_ACTIVE`); typing in progress aborts at the next chunk.
 5. Audit log records every stop and its source.
@@ -120,7 +120,7 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 
 ### 5.7 Audit log without secrets — A6
 
-- `$XDG_STATE_HOME/puente-x11/audit.jsonl`, mode 0600, rotated at 10 MB × 5.
+- `$XDG_STATE_HOME/glasshand/audit.jsonl`, mode 0600, rotated at 10 MB × 5.
 - One line per tool call and per step: timestamp, tool, step type, target (`w`/`e` id, WM_CLASS, role), coordinates, key chord names, result code, duration.
 - `type` logs only length and character classes (e.g. `{"len": 12, "classes": "lower,digit"}`), never text or hashes (short-text hashes are brute-forceable). There is no option to log typed text.
 - Never logged: screenshots, field values, window titles of non-allowed apps, clipboard, environment.
@@ -154,4 +154,4 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 - Same-uid malware can do anything the bridge can; X11 offers no isolation.
 - A steered agent can misuse allowed apps within the rules (§5.6).
 - Password detection is heuristic for custom widgets that do not expose `PASSWORD_TEXT`; fail-closed applies only when classification fails, not when it is wrong.
-- Simultaneous SIGKILL of both processes leaves keys down until the next start or `puente-x11 release` (window: one step, typically < 50 ms).
+- Simultaneous SIGKILL of both processes leaves keys down until the next start or `glasshand release` (window: one step, typically < 50 ms).

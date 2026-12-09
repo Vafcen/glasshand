@@ -1,4 +1,4 @@
-# puente-x11: design
+# glasshand: design
 
 Scope: local MCP server (stdio) in Python that lets an AI agent operate a GNOME 46 desktop on X11 (Zorin OS 18, Ubuntu 24.04 base, Python 3.12). This document fixes the architecture and the API; the threat model is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
@@ -17,7 +17,7 @@ Design goals, in priority order: (1) never harm the user's session, (2) never ac
 MCP client (Claude Code, etc.)
    │ stdio (JSON-RPC)  — no sockets, no ports
    ▼
-┌──────────── puente-x11 guardian (parent process, small) ─────────────┐
+┌──────────── glasshand guardian (parent process, small) ──────────────┐
 │ emergency hotkey (XGrabKey) · stop file · user-activity detection    │
 │ key journal · max-hold watchdog · release-all on any worker exit     │
 └──────┬─────────────── socketpair(AF_UNIX) ────────────────────────────┘
@@ -31,16 +31,16 @@ MCP client (Claude Code, etc.)
 
 - **Guardian** (parent). Does no MCP and has no tool surface. Its own X connection grabs the emergency hotkey, watches the stop file, and listens to XInput2 raw events from non-XTEST devices to detect the user (it reads only device id and event type, never key codes). It keeps the **key journal**: the worker announces every key-down *before* sending it and every key-up after. If the worker exits for any reason (normal exit, exception, SIGTERM, SIGKILL, segfault), if a key stays down longer than `max_hold_ms` (default 1500 ms), or on emergency stop, the guardian releases every journaled key and button over its own X connection. It closes its own copies of stdin/stdout after fork so EOF reaches the worker only.
 - **Worker** (child). Runs the MCP server and every action. Uses `prctl(PR_SET_PDEATHSIG, SIGTERM)`; if the journal socket hits EOF (guardian died) it releases everything and exits.
-- **Double failure** (both killed at once, e.g. OOM): the journal is also mirrored to `$XDG_RUNTIME_DIR/puente-x11/held-keys.json` (tmpfs). Any later start, and the `puente-x11 release` CLI command, releases what it lists plus every modifier. Recovery steps are in THREAT_MODEL.md.
+- **Double failure** (both killed at once, e.g. OOM): the journal is also mirrored to `$XDG_RUNTIME_DIR/glasshand/held-keys.json` (tmpfs). Any later start, and the `glasshand release` CLI command, releases what it lists plus every modifier. Recovery steps are in THREAT_MODEL.md.
 
 Alternative rejected: a single process with `try/finally` + `atexit` + signal handlers. It cannot survive SIGKILL or a hang mid-chord, which is exactly failure 1.
 
 ### 1.2 Modules (planned layout, phase 2 onwards)
 
 ```
-src/puente_x11/
+src/glasshand/
   __main__.py          CLI: serve | release | stop | doctor
-  config.py            loads ~/.config/puente-x11/config.toml (0600, read-only for the bridge)
+  config.py            loads ~/.config/glasshand/config.toml (0600, read-only for the bridge)
   errors.py            error codes (§6)
   guardian/
     supervisor.py      fork/exec, waitpid, signal forwarding
@@ -124,7 +124,7 @@ Token estimates below assume Claude-style counting (~4 chars/token for text; ima
 No parameters. Returns bridge state.
 
 ```
-puente-x11 0.2.0 · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
+glasshand 0.2.0 · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
 ```
 Cost: ~60 tokens.
 
@@ -308,7 +308,7 @@ Token buckets in the worker: 10 `act` calls/s (burst 20), 50 steps per batch, 30
 
 ## 9. Configuration
 
-`~/.config/puente-x11/config.toml`, must be owned by the user with mode 0600 or the bridge refuses to start. Holds: allowlist (WM_CLASS + executable path), per-app flags (`type_without_a11y`, `launch` argv), hotkeys, limits. The bridge only reads it; no tool can modify it. Initial allowlist (executable paths are confirmed on the real desktop at install time, e.g. deb vs snap Firefox):
+`~/.config/glasshand/config.toml`, must be owned by the user with mode 0600 or the bridge refuses to start. Holds: allowlist (WM_CLASS + executable path), per-app flags (`type_without_a11y`, `launch` argv), hotkeys, limits. The bridge only reads it; no tool can modify it. Initial allowlist (executable paths are confirmed on the real desktop at install time, e.g. deb vs snap Firefox):
 
 ```toml
 [hotkeys]
