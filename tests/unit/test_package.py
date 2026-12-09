@@ -9,5 +9,7 @@ def test_version_string() -> None:
 
 
 def test_main_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main() == 0
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
     assert capsys.readouterr().out == f"glasshand {__version__}\n"
