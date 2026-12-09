@@ -583,6 +583,21 @@ class XConnection:
         return (values[0], values[1], values[2], values[3])
 
     def _top_level(self, win: Any) -> Geometry | None:
+        """Outer rectangle of ``win``'s top-level ancestor (the child of the root)."""
+        current = self._top_level_window(win)
+        if current is None:
+            return None
+        size = current.get_geometry()
+        border = int(size.border_width)
+        origin = self._root.translate_coords(current, 0, 0)
+        return Geometry(
+            x=int(origin.x) - border,
+            y=int(origin.y) - border,
+            width=int(size.width) + 2 * border,
+            height=int(size.height) + 2 * border,
+        )
+
+    def _top_level_window(self, win: Any) -> Any | None:
         """Walk up to the child of the root (at most ``_MAX_FRAME_DEPTH`` levels)."""
         root_id = int(self._root.id)
         current = win
@@ -591,19 +606,32 @@ class XConnection:
             # python-xlib answers a plain 0 (X.NONE) instead of a window for "no parent".
             parent = int(getattr(parent_ref, "id", parent_ref))
             if parent == root_id:
-                size = current.get_geometry()
-                border = int(size.border_width)
-                origin = self._root.translate_coords(current, 0, 0)
-                return Geometry(
-                    x=int(origin.x) - border,
-                    y=int(origin.y) - border,
-                    width=int(size.width) + 2 * border,
-                    height=int(size.height) + 2 * border,
-                )
+                return current
             if parent == 0:  # the window is the root itself or detached
                 return None
             current = self._display.create_resource_object("window", parent)
         return None
+
+    def top_level_of(self, xid: int) -> int | None:
+        """The top-level ancestor (child of the root) of ``xid``; ``None`` if it is gone."""
+        with self._budget():
+            try:
+                win = self._display.create_resource_object("window", xid)
+                top = self._top_level_window(win)
+            except (xerror.BadWindow, xerror.BadDrawable):
+                return None
+            return None if top is None else int(top.id)
+
+    def top_level_at(self, x: int, y: int) -> int | None:
+        """The topmost mapped child of the root containing root point ``(x, y)``, if any.
+
+        This sees every top-level window, override-redirect ones included (menus, tooltips,
+        notifications, the shell's own windows), which the EWMH client list does not.
+        """
+        with self._budget():
+            reply = self._root.translate_coords(self._root, x, y)
+            child = int(getattr(reply.child, "id", reply.child))
+        return child or None
 
     def window_title(self, xid: int) -> str | None:
         """``_NET_WM_NAME``, else ``WM_NAME``; ``None`` if the window has none or is gone.

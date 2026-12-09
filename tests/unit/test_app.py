@@ -97,6 +97,10 @@ class FakeClock:
         self.now += seconds
 
 
+def _inside(g: Geometry, x: int, y: int) -> bool:
+    return g.x <= x < g.x + g.width and g.y <= y < g.y + g.height
+
+
 @dataclass
 class FakeDesktop:
     stacked: list[WindowSnapshot] = field(default_factory=lambda: [EDITOR, BROWSER, TERMINAL])
@@ -112,6 +116,7 @@ class FakeDesktop:
     activated: list[str] = field(default_factory=list)
     xid_override: int | None = None
     on_windows: Callable[[], None] | None = None
+    cover: int | None = None  # an override-redirect window on top of everything
 
     def layout(self) -> MonitorLayout:
         return LAYOUT
@@ -136,6 +141,15 @@ class FakeDesktop:
     def activate(self, window_id: str) -> None:
         self.activated.append(window_id)
         self.focus = window_id
+
+    def top_level_at(self, x: int, y: int) -> int | None:
+        if self.cover is not None:
+            return self.cover
+        g = next((w for w in reversed(self.stacked) if _inside(w.outer, x, y)), None)
+        return None if g is None else g.xid
+
+    def top_level_of(self, window: WindowSnapshot) -> int | None:
+        return window.xid
 
 
 @dataclass
@@ -1152,3 +1166,25 @@ def test_stdio_wire_format_with_the_raw_test_client(tmp_path: Path) -> None:
         assert server.wait(20) == 0
     finally:
         server.kill()
+
+
+def test_click_refused_when_another_top_level_window_covers_the_point(world: World) -> None:
+    world.desktop.cover = 999  # e.g. a notification or another app's popup menu
+    result = act(world, [{"click": [400, 300]}])  # lands on the editor (w1) in root pixels
+    assert "APP_NOT_ALLOWED: another window covers w1 at" in text_of(result)
+    assert world.mouse.calls == []
+
+
+def test_click_on_a_frame_belongs_to_that_window(world: World) -> None:
+    editor = world.desktop.stacked[0]
+    framed = replace(
+        world.desktop.stacked[-1],
+        # The terminal's title bar lies over the editor's client area.
+        frame=Geometry(editor.geometry.x, editor.geometry.y, editor.geometry.width, 30),
+    )
+    world.desktop.stacked = [*world.desktop.stacked[:-1], framed]
+    scale = world.shots.known["s1"]
+    x, y = round((editor.geometry.x + 6) / scale), round((editor.geometry.y + 10) / scale)
+    result = act(world, [{"click": [x, y]}])
+    assert f"APP_NOT_ALLOWED: {framed.id} is not allowed" in text_of(result)
+    assert world.mouse.calls == []

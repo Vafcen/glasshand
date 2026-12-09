@@ -6,7 +6,7 @@ The only module allowed to use ``subprocess`` (ruff per-file ignore in ``pyproje
   name and can never add arguments; no shell is involved;
 * the environment is rebuilt from a fixed set of variables, plus the explicit ``DISPLAY`` and
   the per-app accessibility variables of DESIGN.md §7, which affect only that child process.
-  ``NO_AT_BRIDGE`` is never passed on. Nothing session-wide is touched: no gsettings, no dconf,
+  ``NO_AT_BRIDGE`` is never passed on. Nothing session-wide is touched: no desktop setting,
   no D-Bus property is written;
 * stdin, stdout and stderr go to ``/dev/null`` (the MCP stdio must never reach an app), every
   other descriptor is closed and the child gets its own session, so the bridge's signals and

@@ -115,6 +115,12 @@ class Desktop(Protocol):
 
     def activate(self, window_id: str) -> None: ...
 
+    def top_level_at(self, x: int, y: int) -> int | None:
+        """The topmost top-level window at a root point, override-redirect ones included."""
+
+    def top_level_of(self, window: WindowSnapshot) -> int | None:
+        """The top-level window (WM frame, or the client itself) holding ``window``."""
+
 
 class Keys(Protocol):
     """``input.keyboard.Keyboard``."""
@@ -868,8 +874,11 @@ class _Batch:
         for x, y in gate.points:
             if layout.classify(x, y) == OFF_SCREEN:
                 raise GlasshandError(ErrorCode.OFF_SCREEN, f"point {x},{y} is not on a monitor")
-        stacked = self._s.desktop.windows()
+        desktop = self._s.desktop
+        stacked = desktop.windows()
         for x, y in gate.points:
+            # Frames count as part of their window: a title bar or close button of another
+            # window is that window, never the allowed window underneath.
             window = next(
                 (w for w in reversed(stacked) if _contains(w, x, y)),
                 None,
@@ -878,6 +887,13 @@ class _Batch:
                 raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"no app window at {x},{y}")
             gate.window = gate.window or window
             self._require_allowed(window)
+            # What X itself has on top there must be that same window: a menu, notification,
+            # tooltip or shell window (override-redirect, not in the client list) may cover it.
+            top = desktop.top_level_at(x, y)
+            if top is None or top != desktop.top_level_of(window):
+                raise GlasshandError(
+                    ErrorCode.APP_NOT_ALLOWED, f"another window covers {window.id} at {x},{y}"
+                )
 
     def _keyboard_target(self, gate: _Gate, *, navigation: bool) -> None:
         """Keys go to the focused window: allowed, not sensitive, classifiable (phase 2)."""
@@ -963,7 +979,7 @@ class _Batch:
 
 
 def _contains(window: WindowSnapshot, x: int, y: int) -> bool:
-    g = window.geometry
+    g = window.outer
     return g.x <= x < g.x + g.width and g.y <= y < g.y + g.height
 
 

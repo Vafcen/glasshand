@@ -197,6 +197,8 @@ Steps (exactly one key per object):
 
 There is no "key down" or "hold" step: no key outlives a step.
 
+Pointer targets: every point must lie on an allowed window, with the window manager's frame counted as part of its window, and the topmost top-level X window at that point (override-redirect menus, notifications and shell windows included) must be that same window; otherwise `APP_NOT_ALLOWED`.
+
 Output with `return: "changes"` (phase 3, tree diff on the focused window):
 
 ```

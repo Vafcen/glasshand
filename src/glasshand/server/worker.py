@@ -134,6 +134,12 @@ class XDesktop:
     def active_xid(self) -> int | None:
         return self._conn.active_window()
 
+    def top_level_at(self, x: int, y: int) -> int | None:
+        return self._conn.top_level_at(x, y)
+
+    def top_level_of(self, window: WindowSnapshot) -> int | None:
+        return self._conn.top_level_of(window.xid)
+
     def title(self, window: WindowSnapshot) -> str | None:
         return self._tracker.title_of(window)
 
