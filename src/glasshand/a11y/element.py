@@ -10,12 +10,40 @@ unchanged, on the point this yields.
 from glasshand.a11y.ids import ObjectRef
 from glasshand.a11y.tree import _ACCESSIBLE, _COMPONENT, _SCREEN_COORDS, TreeBus, _decode_states
 from glasshand.errors import ErrorCode, GlasshandError
+from glasshand.x11.connection import Geometry
 
 type Extents = tuple[int, int, int, int]
 """``(x, y, width, height)`` in root coordinates."""
 
 _SHOWING = "showing"
 _RECT_LEN = 4
+_TOLERANCE_PX = 4
+
+
+def _close(a: int, b: int) -> bool:
+    return abs(a - b) <= _TOLERANCE_PX
+
+
+def window_offset(frame: Extents | None, window: Geometry, outer: Geometry) -> tuple[int, int]:
+    """What to add to an element's extents to get root coordinates.
+
+    GTK4 on X11 reports screen extents relative to the window. The top-level frame's extents
+    tell which case this is: the same position as the window's client or frame rectangle gives
+    ``(0, 0)``; the same size at another position gives the offset between the two origins.
+    Unknown extents, or a size that matches neither rectangle, are ``INVALID_ARGS``: the
+    position is never guessed.
+    """
+    if frame is not None and frame[2] > 0 and frame[3] > 0:
+        fx, fy, fw, fh = frame
+        for rect in (window, outer):
+            if _close(fw, rect.width) and _close(fh, rect.height):
+                if _close(fx, rect.x) and _close(fy, rect.y):
+                    return (0, 0)
+                return (rect.x - fx, rect.y - fy)
+    raise GlasshandError(
+        ErrorCode.INVALID_ARGS,
+        "cannot place elements of this window on the screen; click by coordinates",
+    )
 
 
 async def read_extents(bus: TreeBus, ref: ObjectRef) -> Extents | None:

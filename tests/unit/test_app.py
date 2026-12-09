@@ -1442,6 +1442,7 @@ def keylog_root() -> A11yNode:
         ),
         anode("password text", "Password", states=_BASE | {"editable"}, path="/pw"),
         anode("push button", "Save", states=_BASE - {"enabled"}, path="/save"),
+        path="/frame",
     )
 
 
@@ -1449,10 +1450,13 @@ class FakeTrees:
     """``Services.read_tree`` and ``read_extents`` over one fake tree."""
 
     def __init__(self) -> None:
-        self.root = keylog_root()
+        self.root: A11yNode | None = keylog_root()
         self.calls: list[tuple[str, str | None]] = []
         self.error: GlasshandError | None = None
-        self.extents: dict[str, Any] = {"/name": (150, 150, 100, 40)}
+        self.extents: dict[str, Any] = {
+            "/name": (150, 150, 100, 40),
+            "/frame": (100, 100, 800, 600),
+        }
         self.extent_reads: list[str] = []
 
     async def read_tree(self, win: WindowSnapshot, title: str | None) -> A11yTree:
@@ -1653,7 +1657,7 @@ def test_click_by_id_goes_to_the_centre_of_the_element(world: World, trees: Fake
     result = call(app, "act", {"steps": [{"click": "e1", "button": "right"}]})
     assert text_of(result).startswith("ok 1/1")
     assert world.mouse.calls == [("click", 200, 170, 3, 1)]
-    assert trees.extent_reads == ["/name"]
+    assert trees.extent_reads == ["/name", "/frame"]
     record = world.audit()[-2]
     assert record["step"] == "click"
     assert record["at"] == [[200, 170]]
@@ -1689,6 +1693,7 @@ def test_id_of_another_window_resolves_in_that_window(world: World, trees: FakeT
     app = world.app()
     view(world, app, window="w2")
     trees.extents["/name"] = (1100, 200, 100, 40)
+    trees.extents["/frame"] = (1000, 100, 800, 600)
     result = call(app, "act", {"steps": [{"click": "e1"}]})
     assert text_of(result).startswith("ok 1/1")
     assert world.mouse.calls == [("click", 1150, 220, 1, 1)]
@@ -1714,6 +1719,7 @@ def test_id_click_outside_every_monitor_is_off_screen(world: World, trees: FakeT
     app = world.app()
     seen(world, app)
     trees.extents["/name"] = (150, 100, 6000, 6000)  # centre far off the monitors
+    trees.extents["/frame"] = (100, 100, 9000, 9000)
     world.desktop.stacked[0] = window(
         "w1", 11, "gedit", "/usr/bin/gedit", Geometry(100, 100, 9000, 9000), active=True
     )
@@ -1786,3 +1792,50 @@ def test_80_node_view_fits_the_token_budget(world: World, trees: FakeTrees) -> N
     assert text.count("\n") >= 80
     assert math.ceil(len(text) / 3.5) <= 900
     assert "(80 of 120 nodes shown" in text
+
+
+def test_gtk4_window_relative_extents_are_translated(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    # GTK4 on X11: the frame and its elements are relative to the window at 100,100.
+    trees.extents["/frame"] = (0, 0, 800, 600)
+    trees.extents["/name"] = (50, 50, 100, 40)
+    result = call(app, "act", {"steps": [{"click": "e1"}]})
+    assert text_of(result).startswith("ok 1/1")
+    assert world.mouse.calls == [("click", 200, 170, 1, 1)]
+
+
+@pytest.mark.parametrize("frame", [None, (0, 0, 10, 10), (0, 0, 0, 0), "gone"])
+def test_id_clicks_are_refused_when_the_window_cannot_be_placed(
+    world: World, trees: FakeTrees, frame: Any
+) -> None:
+    app = world.app()
+    seen(world, app)
+    trees.extents["/frame"] = (
+        GlasshandError(ErrorCode.STALE_ID, "gone") if frame == "gone" else frame
+    )
+    result = call(app, "act", {"steps": [{"click": "e1"}]})
+    assert text_of(result).startswith("error STEP 1/1 INVALID_ARGS: cannot place elements")
+    assert world.mouse.calls == []
+
+
+def test_id_clicks_without_a_known_frame_are_refused(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    app._frames.clear()
+    result = call(app, "act", {"steps": [{"click": "e1"}]})
+    assert "INVALID_ARGS: cannot place elements" in text_of(result)
+
+
+def test_frame_read_errors_other_than_gone_propagate(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    trees.extents["/frame"] = GlasshandError(ErrorCode.TIMEOUT, "slow")
+    assert text_of(call(app, "act", {"steps": [{"click": "e1"}]})).startswith(
+        "error STEP 1/1 TIMEOUT"
+    )
+
+
+def test_view_of_an_unreadable_frame_has_no_nodes(world: World, trees: FakeTrees) -> None:
+    trees.root = None
+    assert text_of(view(world)).endswith("(accessibility tree not available)")

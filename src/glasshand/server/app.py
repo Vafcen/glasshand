@@ -48,7 +48,7 @@ from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
 from glasshand.a11y import view as a11y_view
-from glasshand.a11y.element import Extents
+from glasshand.a11y.element import Extents, window_offset
 from glasshand.a11y.ids import ElementIds, ObjectRef
 from glasshand.a11y.sensitive import Classifier
 from glasshand.a11y.tree import A11yTree
@@ -517,6 +517,8 @@ class App:
             "view": self._view,
         }
         self._ids = ElementIds()
+        self._frames: dict[int, ObjectRef] = {}
+        """Top-level frame of each window's last view, to place its elements."""
 
     # -- MCP surface -------------------------------------------------------------------
 
@@ -707,6 +709,8 @@ class App:
                 if exc.code not in _A11Y_DOWN:
                     raise
             else:
+                if tree.root is not None:
+                    self._frames[window.xid] = tree.root.ref
                 return a11y_view.render(
                     tree,
                     self._ids,
@@ -1045,6 +1049,18 @@ class _Batch:
             return await self._element_centre(target, gate)
         return self._s.screenshots.to_root(space, target[0], target[1])
 
+    async def _frame_offset(self, window: WindowSnapshot, read: ExtentsReader) -> tuple[int, int]:
+        """Offset from AT-SPI screen extents to root coordinates, from the window's frame."""
+        frame_ref = self._app._frames.get(window.xid)
+        frame = None
+        if frame_ref is not None:
+            try:
+                frame = await read(frame_ref)
+            except GlasshandError as exc:
+                if exc.code is not ErrorCode.STALE_ID:
+                    raise
+        return window_offset(frame, window.geometry, window.outer)
+
     async def _element_centre(self, eid: str, gate: _Gate) -> tuple[int, int]:
         """The centre, in root coordinates, of element ``eid`` as it is right now.
 
@@ -1074,8 +1090,9 @@ class _Batch:
             raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists") from None
         if extents is None or extents[2] <= 0 or extents[3] <= 0:
             raise _invalid(f"element {eid} is not visible")
+        dx, dy = await self._frame_offset(window, read)
         x, y, width, height = extents
-        centre = (x + width // 2, y + height // 2)
+        centre = (x + dx + width // 2, y + dy + height // 2)
         if not _contains(window, *centre):
             raise _invalid(f"element {eid} is outside {window.id}")
         gate.window = gate.window or window
