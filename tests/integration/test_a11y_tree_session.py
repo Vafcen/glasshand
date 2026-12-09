@@ -1,0 +1,152 @@
+"""Tree reads of the GTK test apps on the isolated CI display and session bus.
+
+Skipped without GLASSHAND_TEST_DISPLAY and the isolated session (see conftest): it only ever
+talks to the AT-SPI bus of the ``dbus-run-session`` that ``scripts/ci-integration.sh`` creates.
+"""
+
+import asyncio
+import os
+import signal
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+from tests.integration.gtk_apps import GtkApp
+
+from glasshand.a11y.bus import A11yBus
+from glasshand.a11y.tree import DEFAULT_MAX_NODES, A11yNode, A11yTree, read_tree
+from glasshand.x11.connection import XConnection
+from glasshand.x11.monitors import MonitorLayout
+from glasshand.x11.windows import WindowSnapshot, WindowTracker
+
+pytestmark = pytest.mark.integration
+
+WAIT_S = 15.0
+VIEW_TIMEOUT_S = 5.0
+LIST_ITEMS = 150
+
+
+class SpyBus(A11yBus):
+    """The real client, recording every call (member and target path) before sending it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple[str, str]] = []
+
+    async def call(  # noqa: PLR0913, PLR0917
+        self,
+        dest: str,
+        path: str,
+        iface: str,
+        member: str,
+        signature: str = "",
+        body: list[Any] | None = None,
+    ) -> list[Any]:
+        self.seen.append((member, path))
+        return await super().call(dest, path, iface, member, signature, body)
+
+
+@pytest.fixture
+def conn(x_display: str) -> Iterator[XConnection]:
+    connection = XConnection.open(x_display)
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def snapshot_of(conn: XConnection, app: GtkApp) -> WindowSnapshot:
+    tracker = WindowTracker(conn)
+    deadline = time.monotonic() + WAIT_S
+    while time.monotonic() < deadline:
+        for window in tracker.list_windows(MonitorLayout.read(conn)):
+            if window.xid == app.window:
+                return window
+        time.sleep(0.1)
+    pytest.fail("the window manager never listed the test app's window")
+
+
+def walk(node: A11yNode) -> Iterator[A11yNode]:
+    yield node
+    for child in node.children:
+        yield from walk(child)
+
+
+async def read_until(
+    bus: SpyBus, window: WindowSnapshot, ready: Callable[[A11yTree], bool]
+) -> A11yTree:
+    """Apps register a moment after mapping; read until the tree looks complete."""
+    deadline = time.monotonic() + WAIT_S
+    last: A11yTree | None = None
+    while time.monotonic() < deadline:
+        try:
+            last = await read_tree(bus, window, view_timeout_s=VIEW_TIMEOUT_S)
+        except Exception:  # not registered yet
+            last = None
+        if last is not None and last.root is not None and ready(last):
+            return last
+        await asyncio.sleep(0.25)
+    pytest.fail("the app's tree never became readable")
+
+
+def has_name_entry(tree: A11yTree) -> bool:
+    return tree.root is not None and any(n.name == "Name" for n in walk(tree.root))
+
+
+@pytest.mark.parametrize("script", ["keylog_gtk3.py", "keylog_gtk4.py"])
+def test_keylog_apps_are_read_fully(
+    gtk_app_factory: Callable[..., GtkApp], conn: XConnection, script: str
+) -> None:
+    app = gtk_app_factory(script)
+    window = snapshot_of(conn, app)
+
+    async def scenario() -> tuple[A11yTree, SpyBus]:
+        bus = SpyBus()
+        state = await bus.connect()
+        assert state.available
+        try:
+            return await read_until(bus, window, has_name_entry), bus
+        finally:
+            await bus.close()
+
+    tree, bus = asyncio.run(asyncio.wait_for(scenario(), 60))
+    assert tree.root is not None
+    assert not tree.partial
+    assert tree.node_count < DEFAULT_MAX_NODES
+    nodes = list(walk(tree.root))
+    by_name = {n.name: n for n in nodes if n.name}
+    assert "Name" in by_name and "Text" in by_name["Name"].interfaces
+    password = by_name["Password"]
+    assert password.role == "password text"
+    assert password.value is None
+    save = by_name["Save"]
+    assert save.role == "push button" and "sensitive" not in save.states
+    assert any(n.child_count >= LIST_ITEMS for n in nodes)
+    # No text read was ever sent to the password entry.
+    text_targets = {path for member, path in bus.seen if member == "GetText"}
+    assert password.ref[1] not in text_targets
+
+
+def test_blocked_app_gives_a_partial_result_in_time(
+    gtk_app_factory: Callable[..., GtkApp], conn: XConnection
+) -> None:
+    app = gtk_app_factory("slow_app.py", "--block-ms", "10000")
+    window = snapshot_of(conn, app)
+
+    async def scenario() -> tuple[A11yTree, float]:
+        bus = SpyBus()
+        await bus.connect()
+        try:
+            await read_until(bus, window, has_name_entry)
+            os.kill(app.pid, signal.SIGUSR1)
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            tree = await read_tree(bus, window, view_timeout_s=VIEW_TIMEOUT_S)
+            return tree, time.monotonic() - started
+        finally:
+            await bus.close()
+
+    tree, elapsed = asyncio.run(asyncio.wait_for(scenario(), 60))
+    assert tree.partial
+    assert elapsed <= VIEW_TIMEOUT_S + 0.5
