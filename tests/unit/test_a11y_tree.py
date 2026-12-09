@@ -524,6 +524,18 @@ def test_size_only_match_when_position_is_relative() -> None:
     assert read(FakeBus(nodes)).root is not None
 
 
+def test_gtk4_application_window_role_is_a_frame() -> None:
+    """GTK4 exposes GtkApplicationWindow with the ``application`` role, window-relative."""
+    nodes = keylog()
+    nodes["/f"].role = "application"
+    nodes["/f"].extents = (0, 0, 420, 600)
+    nodes["/g"] = FNode("dialog", "Other", extents=(0, 0, 50, 50), ifaces=("Component",))
+    bus = FakeBus(nodes)
+    bus.replies[(ROOT, "GetChildren")] = [[(BUS, "/g"), (BUS, "/f")]]
+    root = read(bus).root or pytest.fail("no root")
+    assert (root.ref, root.role) == ((BUS, "/f"), "application")
+
+
 def two_frames(extra_title: str = "Second") -> FakeBus:
     nodes = keylog()
     nodes["/g"] = FNode("dialog", extra_title, extents=(100, 50, 420, 600), ifaces=("Component",))

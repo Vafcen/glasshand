@@ -44,7 +44,10 @@ _CONCURRENCY = 16
 """Calls in flight at once; the per-call and total budgets still apply to each."""
 _MATCH_TOLERANCE_PX = 4
 _MAX_FRAME_CANDIDATES = 64
-_FRAME_ROLES = frozenset({"frame", "dialog", "window"})
+_FRAME_ROLES = frozenset({"frame", "dialog", "window", "application"})
+"""Roles of a top-level child of the application root. GTK4 gives ``GtkApplicationWindow`` the
+``application`` role (GTK_ACCESSIBLE_ROLE_APPLICATION); only direct children of the app root are
+probed, so this cannot pick up the app root itself."""
 
 _PASSWORD = "password text"  # noqa: S105 - AT-SPI role/state name, not a password
 _SHOWING = "showing"
