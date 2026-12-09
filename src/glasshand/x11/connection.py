@@ -30,12 +30,14 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Self
 
 from Xlib import XK, X, Xatom, protocol
 from Xlib import display as xdisplay
 from Xlib import error as xerror
-from Xlib.ext import randr, res
+from Xlib.ext import ge, randr, res, xinput
+from Xlib.protocol import rq
 
 from glasshand.errors import ErrorCode, GlasshandError
 
@@ -54,6 +56,29 @@ _ACTIVE_WINDOW_SOURCE_PAGER = 2  # EWMH source indication: a pager/tool, not an 
 _ALL_PLANES = 0xFFFFFFFF
 _BITS_PER_PIXEL = 32
 _ROOT_DESTINATION_MASK = X.SubstructureRedirectMask | X.SubstructureNotifyMask
+_XI2_VERSION = (2, 0)
+_XI_EXTENSION = "XInputExtension"
+_XI_ACTIVITY_MASK = (
+    xinput.RawKeyPressMask
+    | xinput.RawButtonPressMask
+    | xinput.RawMotionMask
+    | xinput.HierarchyChangedMask
+)
+# Layout of a raw event after the generic-event header; the keycode/button (``detail``) and
+# everything after the source device are skipped on purpose (THREAT_MODEL §5.3).
+_RAW_EVENT_DATA = rq.Struct(
+    rq.Card16("deviceid"),
+    rq.Card32("time"),
+    rq.Pad(4),
+    rq.Card16("sourceid"),
+)
+_INPUT_DEVICE_USES = {
+    xinput.MasterPointer: "master_pointer",
+    xinput.MasterKeyboard: "master_keyboard",
+    xinput.SlavePointer: "slave_pointer",
+    xinput.SlaveKeyboard: "slave_keyboard",
+    xinput.FloatingSlave: "floating_slave",
+}
 
 MASK_SHIFT = int(X.ShiftMask)
 MASK_LOCK = int(X.LockMask)  # CapsLock
@@ -82,6 +107,37 @@ def keysym_for_name(name: str) -> int:
 
 class XConnectionError(Exception):
     """The X connection could not be opened, lacks XTEST, or is closed."""
+
+
+class InputEventKind(Enum):
+    """Kinds of XInput2 events the activity monitor cares about (never their payload)."""
+
+    KEY = "key"
+    BUTTON = "button"
+    MOTION = "motion"
+    HIERARCHY = "hierarchy"  # the device list changed; re-list the devices
+
+
+@dataclass(frozen=True, slots=True)
+class InputEvent:
+    """One raw XInput2 event reduced to its kind and source device id.
+
+    For ``HIERARCHY`` the source id carries no meaning (0).
+    """
+
+    kind: InputEventKind
+    source_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class InputDevice:
+    """One XInput2 device. ``use`` is one of ``master_pointer``, ``master_keyboard``,
+    ``slave_pointer``, ``slave_keyboard``, ``floating_slave`` or ``unknown``."""
+
+    device_id: int
+    name: str
+    use: str
+    enabled: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +237,13 @@ class KeyboardMapping:
         return self.keysyms[keycode - self.min_keycode]
 
 
+_RAW_KINDS = {
+    xinput.RawKeyPress: InputEventKind.KEY,
+    xinput.RawButtonPress: InputEventKind.BUTTON,
+    xinput.RawMotion: InputEventKind.MOTION,
+}
+
+
 class XConnection:
     """One connection to one X display. Not thread-safe; use from a single thread."""
 
@@ -194,6 +257,7 @@ class XConnection:
         self._timed_out = False
         self._randr_first_event: int | None = None
         self._xres_ok: bool | None = None
+        self._xi_major: int | None = None
 
     @classmethod
     def open(cls, display: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> Self:
@@ -532,6 +596,74 @@ class XConnection:
             if int(entry.spec.mask) == res.LocalClientPIDMask and entry.value:
                 return int(entry.value[0])
         return None
+
+    # -- XInput2 activity events (only type and source device are read) --------------
+
+    def select_input_events(self) -> None:
+        """Select raw key/button/motion and hierarchy events on the root for all devices.
+
+        Requires XInput 2.0 or newer. Raw events carry no window or position here: only the
+        event kind and source device id are ever read (see ``drain_input_events``).
+        """
+        if not self._display.has_extension(_XI_EXTENSION):
+            msg = "the X server has no XInput extension"
+            raise XConnectionError(msg)
+        with self._budget():
+            version = self._display.xinput_query_version()
+            if (int(version.major_version), int(version.minor_version)) < _XI2_VERSION:
+                msg = "the X server does not support XInput 2"
+                raise XConnectionError(msg)
+            major = int(self._display.query_extension(_XI_EXTENSION).major_opcode)
+            for evtype in (xinput.RawKeyPress, xinput.RawButtonPress, xinput.RawMotion):
+                self._display.ge_add_event_data(major, evtype, _RAW_EVENT_DATA)
+            self._root.xinput_select_events([(xinput.AllDevices, _XI_ACTIVITY_MASK)])
+            self._display.sync()
+            self._xi_major = major
+
+    def input_devices(self) -> tuple[InputDevice, ...]:
+        """List all XInput2 devices (masters and slaves)."""
+        with self._budget():
+            reply = self._display.xinput_query_device(xinput.AllDevices)
+            return tuple(
+                InputDevice(
+                    device_id=int(info.deviceid),
+                    name=str(info.name),
+                    use=_INPUT_DEVICE_USES.get(int(info.use), "unknown"),
+                    enabled=bool(info.enabled),
+                )
+                for info in reply.devices
+            )
+
+    def input_fd(self) -> int:
+        """File descriptor of the connection, for ``select()``."""
+        return int(self._display.fileno())
+
+    def drain_input_events(self) -> tuple[InputEvent, ...]:
+        """Drain pending events without blocking; keep only (kind, source device id).
+
+        Requires ``select_input_events``. Keycodes, buttons and coordinates are never read.
+        Other events on this connection are discarded, so use a connection of its own.
+        """
+        if self._xi_major is None:
+            msg = "select_input_events() has not been called"
+            raise XConnectionError(msg)
+        found: list[InputEvent] = []
+        with self._budget():
+            for _ in range(int(self._display.pending_events())):
+                event = self._display.next_event()
+                if (
+                    int(event.type) & 0x7F != ge.GenericEventCode
+                    or int(event.extension) != self._xi_major
+                ):
+                    continue
+                evtype = int(event.evtype)
+                if evtype == xinput.HierarchyChanged:
+                    found.append(InputEvent(InputEventKind.HIERARCHY, 0))
+                    continue
+                kind = _RAW_KINDS.get(evtype)
+                if kind is not None:
+                    found.append(InputEvent(kind, int(event.data["sourceid"])))
+        return tuple(found)
 
     # -- time budget -----------------------------------------------------------------
 
