@@ -7,6 +7,7 @@ dynamic guards O2-O4 are session fixtures in ``tests/conftest.py``.
 from pathlib import Path
 
 import pytest
+
 from tests.a11y_guard import scan_source_tree
 
 SRC = Path(__file__).resolve().parents[2] / "src"
