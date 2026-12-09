@@ -160,12 +160,17 @@ class FakeKeys:
     typed: list[str] = field(default_factory=list)
     chunks: list[int] = field(default_factory=list)
     error: Exception | None = None
+    unmappable: str = ""
     on_char: Callable[[int], None] | None = None
 
     def press_chord(self, chord: str) -> None:
         if self.error is not None:
             raise self.error
         self.chords.append(chord)
+
+    def check_text(self, text: str) -> None:
+        if any(char in self.unmappable for char in text):
+            raise GlasshandError(ErrorCode.UNMAPPABLE_CHAR, "no key produces: that")
 
     def type_text(
         self, text: str, focus_check: FocusCheck, *, before_chunk: BeforeChunk | None = None
@@ -984,6 +989,14 @@ def test_losing_at_spi_mid_text_stops_unless_type_without_a11y(tmp_path: Path) -
     gedit.classify_focus = sequence(NOT_SENSITIVE, NOT_SENSITIVE, None)
     assert text_of(act(gedit, [{"type": "b" * 45}])).startswith("ok 1/1")
     assert len(gedit.keys.typed) == 45
+
+
+def test_unmappable_text_is_refused_before_the_first_chunk(world: World) -> None:
+    world.keys.unmappable = "€"
+    world.classify_focus = verdict_of(NOT_SENSITIVE)
+    text = text_of(act(world, [{"type": "a" * 45 + "€"}]))
+    assert "UNMAPPABLE_CHAR" in text
+    assert world.keys.typed == []
 
 
 def test_every_chunk_is_classified(world: World) -> None:

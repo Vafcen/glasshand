@@ -494,6 +494,15 @@ def test_unmappable_character_aborts_before_anything_is_pressed_or_checked() -> 
     assert world.focus_calls == 0
 
 
+def test_check_text_validates_the_whole_text_and_presses_nothing() -> None:
+    world = World()
+    world.keyboard.check_text("a" * (CHUNK_CHARS * 3))
+    with pytest.raises(GlasshandError) as info:
+        world.keyboard.check_text("a" * (CHUNK_CHARS * 3) + "😀")
+    assert info.value.code is ErrorCode.UNMAPPABLE_CHAR
+    assert world.log == []
+
+
 @pytest.mark.parametrize("typed", [0, 1, 7, CHUNK_CHARS, CHUNK_CHARS * 2 + 3])
 def test_focus_change_stops_typing_at_the_next_character_with_nothing_down(typed: int) -> None:
     world = World()

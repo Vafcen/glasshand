@@ -131,6 +131,8 @@ class Keys(Protocol):
 
     def press_chord(self, chord: str) -> None: ...
 
+    def check_text(self, text: str) -> None: ...
+
     def type_text(
         self, text: str, focus_check: FocusCheck, *, before_chunk: BeforeChunk | None = None
     ) -> None: ...
@@ -1017,6 +1019,7 @@ class _Batch:
         assert window is not None  # noqa: S101 - set by the policy stage
         assert app is not None  # noqa: S101 - set by the policy stage
         xid = window.xid
+        self._s.keyboard.check_text(text)  # UNMAPPABLE_CHAR before any key goes down
         for start in range(0, len(text), CHUNK_CHARS):
             await self._check_element(window, app, start)
             self._s.keyboard.type_text(

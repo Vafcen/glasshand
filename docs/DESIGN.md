@@ -262,6 +262,10 @@ Order of preference for `type`:
 
 Typing is refused (`PASSWORD_FIELD`) into anything classified as sensitive (THREAT_MODEL.md §5.4).
 
+AT-SPI typing rule (`a11y/sensitive.py`, `server/app.py`):
+- With AT-SPI available, typing into the focused element (and any key other than Tab, Shift+Tab, Escape) is allowed only if the element classifies as not sensitive. Every doubt (unreadable role or states, no focused node, a partial tree whose focused node has unread children, a terminal whose text was not read in full) counts as sensitive. `type_without_a11y` is only the explicit fallback for apps whose element cannot be classified because AT-SPI is unavailable (no bus, tripped tripwire, timeout, app not on the bus); it never overrides a verdict.
+- Per-chunk re-classification: the whole text is validated first (`UNMAPPABLE_CHAR` before any key is pressed), then typed in chunks of at most 20 characters. Before every chunk, including the first, the focused element is classified again, because an application can move the focus inside the same X window while text is typed (an auto-advancing OTP box, a field that tabs on Enter, a page script) and the per-character X focus check cannot see that. A sensitive or unknown verdict stops typing at once with `PASSWORD_FIELD`; a verdict that becomes unavailable mid-text stops with `A11Y_UNAVAILABLE` unless the app has `type_without_a11y`. The error carries only how many characters were typed, never the text.
+
 ## 6. Errors and timeouts
 
 Every error is one line: `error <CODE>: <short message>` (+ step index inside `act`). Codes:

@@ -4,6 +4,7 @@ Nothing here opens an X connection or runs the MCP server for real: every outsid
 replaced. The real path is covered by the Xvfb end-to-end tests.
 """
 
+import asyncio
 import contextlib
 import json
 import os
@@ -241,6 +242,21 @@ def test_build_app_wires_real_services(monkeypatch: pytest.MonkeyPatch, tmp_path
         "tripwire",
         "A11Y_UNAVAILABLE",
     )
+    # The classifier reads over that same bus; once it is tripped it answers None, sending nothing.
+    assert services.classify_focus is not None
+    bus = services.a11y
+
+    async def never_send(*_args: object) -> None:
+        raise AssertionError("a tripped bus must not send")
+
+    monkeypatch.setattr(bus, "_send", never_send)
+    classify = services.classify_focus
+
+    async def tripped_verdict() -> object:
+        bus._latch("screen reader on", "test")
+        return await classify(allowed)
+
+    assert asyncio.run(tripped_verdict()) is None
     assert services.stop_file == tmp_path / "run" / "glasshand" / "STOP"
     services.thumbnail("m1")
     assert captured == ["m1"]

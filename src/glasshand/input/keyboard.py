@@ -183,9 +183,7 @@ class Keyboard:
         each character ``focus_check()`` must return ``True`` or ``GlasshandError(FOCUS_CHANGED)``
         is raised with everything typed so far already released.
         """
-        keymap = Keymap(self._conn.keyboard_mapping())
-        # Resolved up front: a keyboard without the needed Shift/level 3 key fails here.
-        plan = [_stroke_keycodes(keymap, stroke) for stroke in keymap.plan(text)]
+        plan = self._plan_text(text)
         for start in range(0, len(plan), CHUNK_CHARS):
             chunk = plan[start : start + CHUNK_CHARS]
             if before_chunk is not None:
@@ -197,7 +195,20 @@ class Keyboard:
                     raise GlasshandError(ErrorCode.FOCUS_CHANGED, "the focused window changed")
                 self._press_together(keycodes)
 
+    def check_text(self, text: str) -> None:
+        """Raise ``UNMAPPABLE_CHAR`` (or ``INVALID_ARGS``) if ``text`` cannot be typed whole.
+
+        Nothing is pressed. Callers that type a long text in several ``type_text`` calls use it
+        to refuse the whole text before the first key goes down.
+        """
+        self._plan_text(text)
+
     # -- planning --------------------------------------------------------------------
+
+    def _plan_text(self, text: str) -> list[tuple[int, ...]]:
+        keymap = Keymap(self._conn.keyboard_mapping())
+        # Resolved up front: a keyboard without the needed Shift/level 3 key fails here.
+        return [_stroke_keycodes(keymap, stroke) for stroke in keymap.plan(text)]
 
     def _plan_chord(self, chord: str) -> tuple[int, ...]:
         try:

@@ -36,6 +36,7 @@ from typing import Final, NoReturn, Protocol
 from PIL import Image
 
 from glasshand.a11y.bus import A11yBus
+from glasshand.a11y.sensitive import make_classifier
 from glasshand.config import Config, ConfigError, load_config
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.guardian.cleanup import release_everything
@@ -184,6 +185,7 @@ def build_app(
     def tripwire() -> None:
         audit.record_security(SecurityEvent.TRIPWIRE, "a11y", result=ErrorCode.A11Y_UNAVAILABLE)
 
+    a11y = A11yBus(config.limits.atspi_call_timeout_s, on_trip=tripwire)
     services = Services(
         config=config,
         desktop=desktop,
@@ -200,7 +202,8 @@ def build_app(
         clock=time.monotonic,
         sleep=time.sleep,
         notices=tuple(notices),
-        a11y=A11yBus(config.limits.atspi_call_timeout_s, on_trip=tripwire),
+        a11y=a11y,
+        classify_focus=make_classifier(a11y),  # the same bus: a tripped bus gives None verdicts
     )
     return App(services)
 
