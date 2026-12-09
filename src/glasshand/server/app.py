@@ -11,7 +11,8 @@ Every ``act`` step passes the same gates, in this order (THREAT_MODEL.md §5.3-5
 2. user active? (the guardian saw physical input in the last 3 s);
 3. screen locked? (fails closed);
 4. policy on the target window: allowlist (WM_CLASS + executable + X-Resource PID), sensitive
-   windows, forbidden chords, and the phase-2 rule that typing needs ``type_without_a11y``;
+   windows, forbidden chords, and the focused element: with AT-SPI it must classify as not
+   sensitive (a11y/sensitive.py), without AT-SPI typing needs ``type_without_a11y``;
 5. rate limiter (the batch's ``act`` token is taken at step 1);
 6. the input module.
 
@@ -42,6 +43,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
+from glasshand.a11y.sensitive import Classifier
 from glasshand.config import AppConfig, Config
 from glasshand.config import Limits as ConfigLimits
 from glasshand.errors import ErrorCode, GlasshandError, format_error
@@ -204,6 +206,9 @@ class Services:
     """Startup warnings shown by ``status`` (e.g. a stop hotkey that could not be grabbed)."""
     a11y: A11yHealth | None = None
     """The AT-SPI client; ``None`` reports ``a11y: unavailable`` (O6)."""
+    classify_focus: Classifier | None = None
+    """Classifies the focused element of a window (phase 3); ``None``, or a ``None`` verdict,
+    means AT-SPI is unavailable and only ``type_without_a11y`` apps may be typed into."""
 
 
 def app_for_window(config: Config, window: WindowSnapshot) -> AppConfig | None:
@@ -843,7 +848,7 @@ class _Batch:
         # Gates 1-3.
         await app._check_live()
         # Gate 4: policy on the target.
-        self._policy(step, gate)
+        await self._policy(step, gate)
         # Gate 5: rate limiter.
         limiter = self._s.limiter
         if first:
@@ -869,7 +874,7 @@ class _Batch:
 
     # -- gate 4 ------------------------------------------------------------------------
 
-    def _policy(self, step: Step, gate: _Gate) -> None:
+    async def _policy(self, step: Step, gate: _Gate) -> None:
         if isinstance(step, ClickStep | ScrollStep):
             gate.points = (self._root(step.point, step.space),)
         elif isinstance(step, DragStep):
@@ -877,10 +882,10 @@ class _Batch:
         if gate.points:
             self._pointer_targets(gate)
         elif isinstance(step, TypeStep):
-            self._keyboard_target(gate, navigation=False)
+            await self._keyboard_target(gate, navigation=False)
         elif isinstance(step, KeyStep):
             self._check_chord(step.chord)
-            self._keyboard_target(gate, navigation=key_allowed_in_sensitive(step.chord))
+            await self._keyboard_target(gate, navigation=key_allowed_in_sensitive(step.chord))
         elif isinstance(step, FocusStep):
             window = next((w for w in self._s.desktop.windows() if w.id == step.window), None)
             if window is None:
@@ -918,8 +923,13 @@ class _Batch:
                     ErrorCode.APP_NOT_ALLOWED, f"another window covers {window.id} at {x},{y}"
                 )
 
-    def _keyboard_target(self, gate: _Gate, *, navigation: bool) -> None:
-        """Keys go to the focused window: allowed, not sensitive, classifiable (phase 2)."""
+    async def _keyboard_target(self, gate: _Gate, *, navigation: bool) -> None:
+        """Keys go to the focused window: allowed, and the focused element not sensitive.
+
+        With AT-SPI the element must classify as not sensitive; every doubt counts as sensitive
+        (a11y/sensitive.py). Without AT-SPI only ``type_without_a11y`` apps may be typed into.
+        The refusal names a reason code, never the field's text.
+        """
         window = self._s.desktop.focused()
         if window is None:
             raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, "no window has the focus")
@@ -929,10 +939,19 @@ class _Batch:
             return
         if is_sensitive_window(window.info):
             raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
+        classify = self._s.classify_focus
+        verdict = None if classify is None else await classify(window)
+        if verdict is not None:
+            if verdict.sensitive:
+                raise GlasshandError(
+                    ErrorCode.PASSWORD_FIELD,
+                    f"the focused field of {window.id} is sensitive ({verdict.reason})",
+                )
+            return
         if not app.type_without_a11y:
             raise GlasshandError(
                 ErrorCode.A11Y_UNAVAILABLE,
-                f"cannot classify the focused field of {app.name} without AT-SPI (phase 3); "
+                f"cannot classify the focused field of {app.name} without AT-SPI; "
                 "typing needs type_without_a11y in the config",
             )
 

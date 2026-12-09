@@ -20,6 +20,7 @@ from PIL import Image
 from tests.mcp_stdio import McpProcess
 
 from glasshand import __version__
+from glasshand.a11y.sensitive import NOT_SENSITIVE, UNKNOWN, Classifier, Reason, Sensitivity
 from glasshand.config import AppConfig, Config, Hotkeys, Limits, Policy
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.guardian.journal import GuardianState, JournalError
@@ -311,6 +312,7 @@ class World:
         )
         self.limiter = RateLimiter(rate_limits(self.config.limits), clock=self.clock)
         self.notices: tuple[str, ...] = ()
+        self.classify_focus: Classifier | None = None
 
     async def screen_locked(self) -> bool:
         self.lock_checks += 1
@@ -334,6 +336,7 @@ class World:
                 clock=self.clock,
                 sleep=self.clock.sleep,
                 notices=self.notices,
+                classify_focus=self.classify_focus,
             )
         )
 
@@ -909,6 +912,76 @@ def test_navigation_keys_reach_sensitive_and_unclassified_windows(world: World) 
     world.desktop.focus = "w2"
     assert text_of(act(world, [{"key": "shift+Tab"}])).startswith("ok 1/1")
     assert "A11Y_UNAVAILABLE" in text_of(act(world, [{"key": "a"}]))
+
+
+def verdict_of(answer: Sensitivity | None, seen: list[int] | None = None) -> Classifier:
+    async def classify(window: WindowSnapshot) -> Sensitivity | None:
+        if seen is not None:
+            seen.append(window.xid)
+        return answer
+
+    return classify
+
+
+def test_phase3_typing_needs_a_not_sensitive_focused_element(world: World) -> None:
+    seen: list[int] = []
+    world.classify_focus = verdict_of(NOT_SENSITIVE, seen)
+    # Firefox has no type_without_a11y: AT-SPI is what lets it through.
+    world.desktop.focus = "w2"
+    assert text_of(act(world, [{"type": "hi"}, {"key": "ctrl+a"}])).startswith("ok 2/2")
+    assert seen == [12, 12]
+    assert world.keys.typed
+
+
+@pytest.mark.parametrize("answer", [Sensitivity(Reason.PASSWORD_ROLE), UNKNOWN])
+def test_phase3_sensitive_or_unknown_focus_is_refused_and_audited(
+    world: World, answer: Sensitivity
+) -> None:
+    world.classify_focus = verdict_of(answer)
+    # GEDIT has type_without_a11y: it must not override a verdict that exists.
+    text = text_of(act(world, [{"type": "hunter2"}]))
+    assert text.startswith("error STEP 1/1 PASSWORD_FIELD")
+    assert "hunter2" not in text
+    assert not world.keys.typed
+    records = world.audit()
+    denial = next(r for r in records if r["level"] == "security")
+    assert denial["result"] == "PASSWORD_FIELD"
+    assert "hunter2" not in json.dumps(records)
+    assert "PASSWORD_FIELD" in text_of(act(world, [{"key": "a"}]))
+    assert not world.keys.chords
+
+
+def test_phase3_navigation_keys_skip_the_classifier(world: World) -> None:
+    seen: list[int] = []
+    world.classify_focus = verdict_of(Sensitivity(Reason.PASSWORD_ROLE), seen)
+    assert text_of(act(world, [{"key": "Tab"}, {"key": "Escape"}])).startswith("ok 2/2")
+    assert not seen
+
+
+def test_phase3_unavailable_falls_back_to_type_without_a11y(world: World) -> None:
+    world.classify_focus = verdict_of(None)
+    assert text_of(act(world, [{"type": "ok"}])).startswith("ok 1/1")  # gedit opted in
+    world.desktop.focus = "w2"
+    assert "A11Y_UNAVAILABLE" in text_of(act(world, [{"type": "no"}]))
+
+
+def test_phase3_classifier_errors_refuse(world: World) -> None:
+    async def broken(window: WindowSnapshot) -> Sensitivity | None:
+        raise RuntimeError("boom")
+
+    world.classify_focus = broken
+    text = text_of(act(world, [{"type": "x"}]))
+    assert "INTERNAL" in text
+    assert not world.keys.typed
+
+
+def test_phase3_sensitive_window_is_refused_before_classifying(world: World) -> None:
+    seen: list[int] = []
+    world.classify_focus = verdict_of(NOT_SENSITIVE, seen)
+    world.desktop.stacked.append(VAULT)
+    world.desktop.focus = "w4"
+    assert "PASSWORD_FIELD" in text_of(act(world, [{"type": "x"}]))
+    assert not seen
 
 
 # --------------------------------------------------------------------------------------------
