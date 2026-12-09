@@ -245,7 +245,7 @@ Rules:
 
 Order of preference for `type`:
 1. **AT-SPI `EditableText.InsertText`** at the caret (phase 3), when the target exposes it: no key events at all, so no stuck-key risk and no keymap issues.
-2. **XTest key events**, characters that map to an existing keycode in the current keymap (with Shift / AltGr level as needed). Every character = down+up of its key inside one function; modifiers wrapped in `try/finally`. Typed in chunks of 20 characters; before each chunk the worker re-checks the focused window (and, in phase 3, the focused element) and aborts with `FOCUS_CHANGED` if it moved.
+2. **XTest key events**, characters that map to an existing keycode in the current keymap (with Shift / AltGr level as needed). Every character = down+up of its key inside one function; modifiers wrapped in `try/finally`. Paced in chunks of 20 characters (rate limiter). Before every character the worker re-checks the focused window (one cheap X round trip), so if another window takes the focus at most the character racing with the switch can go astray; in phase 3 the focused element is also re-checked before each chunk. Either check aborts with `FOCUS_CHANGED`.
 3. Characters with no keycode: rejected with `UNMAPPABLE_CHAR` listing them. The keymap is **never** remapped (xdotool's spare-keycode trick can leave the user's keymap altered after a crash). The clipboard is not used (it would overwrite and expose the user's clipboard).
 
 Typing is refused (`PASSWORD_FIELD`) into anything classified as sensitive (THREAT_MODEL.md §5.4).

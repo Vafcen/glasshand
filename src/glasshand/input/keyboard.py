@@ -39,7 +39,7 @@ from glasshand.security.policy import ChordError, parse_chord
 from glasshand.x11.connection import KeyboardMapping
 
 CHUNK_CHARS = 20
-"""Characters typed between two focus re-checks (DESIGN.md §5)."""
+"""Characters per pacing chunk (DESIGN.md §5); the focus is re-checked per character."""
 
 FocusCheck = Callable[[], bool]
 """Returns ``True`` while the intended target still has the focus."""
@@ -179,9 +179,9 @@ class Keyboard:
         """Type ``text`` in chunks of ``CHUNK_CHARS`` characters.
 
         The whole text is planned first (``UNMAPPABLE_CHAR`` before anything is pressed).
-        Before each chunk ``before_chunk(n)`` runs (the rate limiter may block there), then
-        ``focus_check()`` must return ``True`` or ``GlasshandError(FOCUS_CHANGED)`` is raised
-        with everything typed so far already released.
+        Before each chunk ``before_chunk(n)`` runs (the rate limiter may block there). Before
+        each character ``focus_check()`` must return ``True`` or ``GlasshandError(FOCUS_CHANGED)``
+        is raised with everything typed so far already released.
         """
         keymap = Keymap(self._conn.keyboard_mapping())
         # Resolved up front: a keyboard without the needed Shift/level 3 key fails here.
@@ -190,9 +190,11 @@ class Keyboard:
             chunk = plan[start : start + CHUNK_CHARS]
             if before_chunk is not None:
                 before_chunk(len(chunk))
-            if not focus_check():
-                raise GlasshandError(ErrorCode.FOCUS_CHANGED, "the focused window changed")
             for keycodes in chunk:
+                # Checked before every character, not once per chunk: if another window takes
+                # the focus, at most the character racing with the switch can go astray.
+                if not focus_check():
+                    raise GlasshandError(ErrorCode.FOCUS_CHANGED, "the focused window changed")
                 self._press_together(keycodes)
 
     # -- planning --------------------------------------------------------------------

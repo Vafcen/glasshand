@@ -34,6 +34,8 @@ SETTLE_S = 0.3
 
 ASCII = "".join(chr(code) for code in range(0x20, 0x7F))
 LATIN1_AND_MORE = "ñÑçÇ¿¡€@ºª·"
+# Dead keys on the es layout (dead_circumflex, dead_grave): no single stroke types them.
+ES_DEAD = "^`"
 KEYSYM_CONTROL_L = 0xFFE3
 KEYSYM_SHIFT_L = 0xFFE1
 KEYSYM_T = 0x74
@@ -192,7 +194,7 @@ def test_types_ascii_and_latin1_exactly_and_leaves_nothing_down(
     x_display: str, rig: Rig, apps: Callable[..., App]
 ) -> None:
     _setxkbmap(x_display, "es")
-    text = ASCII + "\t\n" + LATIN1_AND_MORE
+    text = "".join(ch for ch in ASCII if ch not in ES_DEAD) + "\t\n" + LATIN1_AND_MORE
     keymap_before = rig.typing.keyboard_mapping()
     keylog = apps("keylog_xlib.py", "keylog")
     window = int(_wait_for_event(keylog.out, "ready")["window"])
@@ -244,11 +246,17 @@ def test_focus_thief_aborts_typing_with_focus_changed(rig: Rig, apps: Callable[.
     thief = apps("focus_thief.py", "thief", "--delay-ms", "300")
     _wait_for_event(thief.out, "armed")
     chunks = 20  # 20 chunks paced at 50 ms take at least 1 s; the thief strikes after 300 ms
+    on_target = rig.focus_is(window)
+    checked: list[bool] = []
+
+    def focus_check() -> bool:
+        checked.append(on_target())
+        return checked[-1]
 
     with pytest.raises(GlasshandError) as info:
         rig.keyboard.type_text(
             "a" * (CHUNK_CHARS * chunks),
-            rig.focus_is(window),
+            focus_check,
             before_chunk=lambda _count: time.sleep(0.05),
         )
 
@@ -256,7 +264,11 @@ def test_focus_thief_aborts_typing_with_focus_changed(rig: Rig, apps: Callable[.
     _wait_for_event(thief.out, "stolen")
     typed = "".join(e["text"] for e in _settled_keys(keylog.out) if e["event"] == "press")
     assert set(typed) <= {"a"}
-    assert len(typed) % CHUNK_CHARS == 0  # only whole, focus-checked chunks were typed
+    # Focus is re-checked before every character: typing stops at the first failed check, and
+    # at most the one character racing with the focus switch can land elsewhere.
+    sent = checked.count(True)
+    assert checked[-1] is False
+    assert 0 <= sent - len(typed) <= 1
     assert len(typed) < CHUNK_CHARS * chunks
     assert rig.probe.query_keymap() == frozenset()
     assert rig.server.held == frozenset()

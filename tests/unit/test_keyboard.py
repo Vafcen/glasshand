@@ -461,12 +461,12 @@ def test_type_text_types_each_character_with_its_modifiers_only() -> None:
     assert world.log == expected
 
 
-def test_type_text_pacing_hook_runs_before_each_focus_check() -> None:
+def test_type_text_paces_per_chunk_and_checks_focus_per_character() -> None:
     world = World()
     text = "x" * (CHUNK_CHARS * 2 + 5)
     world.keyboard.type_text(text, world.focus_check, before_chunk=world.before_chunk)
     assert world.pacing == [CHUNK_CHARS, CHUNK_CHARS, 5]
-    assert world.focus_calls == 3
+    assert world.focus_calls == len(text)
     pacing_positions = [i for i, (kind, _) in enumerate(world.log) if kind == "pacing"]
     assert len(pacing_positions) == 3
     assert len(world.presses()) == len(text)
@@ -494,15 +494,16 @@ def test_unmappable_character_aborts_before_anything_is_pressed_or_checked() -> 
     assert world.focus_calls == 0
 
 
-def test_focus_changed_at_a_chunk_boundary_stops_typing_with_nothing_down() -> None:
+@pytest.mark.parametrize("typed", [0, 1, 7, CHUNK_CHARS, CHUNK_CHARS * 2 + 3])
+def test_focus_change_stops_typing_at_the_next_character_with_nothing_down(typed: int) -> None:
     world = World()
     text = "a" * (CHUNK_CHARS * 3)
-    answers = [True, True, False]  # the third check fails
+    answers = [True] * typed + [False]  # the check before character ``typed`` fails
     with pytest.raises(GlasshandError) as info:
         world.keyboard.type_text(text, lambda: world.focus_check(answers))
     assert info.value.code is ErrorCode.FOCUS_CHANGED
-    assert world.focus_calls == 3
-    assert len(world.presses()) == CHUNK_CHARS * 2  # exactly the two checked chunks
+    assert world.focus_calls == typed + 1
+    assert len(world.presses()) == typed  # exactly the characters checked before the change
     assert world.down == set()
     assert world.held == set()
 
