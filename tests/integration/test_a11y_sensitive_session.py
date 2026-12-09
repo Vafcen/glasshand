@@ -60,6 +60,7 @@ class Bridge:
 
     def __init__(self, conn: XConnection, window: WindowSnapshot, tmp_path: Path) -> None:
         self.bus = A11yBus()
+        self.classify = make_classifier(self.bus)
         self.window = window
         app_config = AppConfig(
             "target", window.info.wm_class, str(Path(SYSTEM_PYTHON).resolve()), (SYSTEM_PYTHON,)
@@ -81,7 +82,7 @@ class Bridge:
             screen_locked=not_locked,
             clock=time.monotonic,
             sleep=time.sleep,
-            classify_focus=make_classifier(self.bus),
+            classify_focus=self.classify,
         )
         self.app = App(services)
         self.audit_path = tmp_path / "audit.jsonl"
@@ -124,14 +125,18 @@ def key_events(app: GtkApp) -> list[dict[str, Any]]:
 
 
 async def focus_until_classified(bridge: Bridge) -> None:
-    """Focus the window and wait until the app's tree is readable (apps register late)."""
+    """Focus the window and wait until its focused element gets a verdict (apps register late).
+
+    Escape is a navigation key and skips the classifier, so a successful act alone does not
+    prove the tree is readable; the classifier itself is asked until it answers.
+    """
     deadline = time.monotonic() + WAIT_S
     while time.monotonic() < deadline:
         text = await bridge.act([{"focus": bridge.window.id}, {"wait": 200}, {"key": "Escape"}])
-        if text.startswith("ok"):
+        if text.startswith("ok") and await bridge.classify(bridge.window) is not None:
             return
         await asyncio.sleep(0.25)
-    pytest.fail("could not focus the test app")
+    pytest.fail("the test app's focused element never became classifiable")
 
 
 async def refused_and_untouched(bridge: Bridge, app: GtkApp, steps: list[dict[str, Any]]) -> None:
