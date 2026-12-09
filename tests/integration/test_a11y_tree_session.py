@@ -166,8 +166,10 @@ def test_keylog_apps_are_read_fully(
     ]
     assert secrets, f"no password node in the tree:\n{dump}"
     assert all(n.value is None for n in secrets)
-    save = by_name.get("Save") or pytest.fail(f"no Save button:\n{dump}")
-    assert save.role == "push button" and "sensitive" not in save.states
+    # A GTK button holds a label with the same name; the button is the one that matters.
+    buttons = [n for n in nodes if n.name == "Save" and n.role == "push button"]
+    assert len(buttons) == 1, f"expected one Save button:\n{dump}"
+    assert "sensitive" not in buttons[0].states
     assert any(n.child_count >= LIST_ITEMS for n in nodes)
     # No text read was ever sent to the password entry.
     text_targets = {path for member, path in bus.seen if member == "GetText"}
