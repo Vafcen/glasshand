@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,7 +60,9 @@ def write_config(config_home: Path, display: str, keylog_out: Path) -> None:
         handle.write(text)
 
 
-def bridge_env(tmp_path: Path, display: str) -> dict[str, str]:
+def bridge_env(
+    tmp_path: Path, display: str, overrides: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """A minimal environment: the test display, temp XDG dirs and the isolated session bus."""
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
@@ -77,14 +79,21 @@ def bridge_env(tmp_path: Path, display: str) -> dict[str, str]:
     bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if bus:
         env["DBUS_SESSION_BUS_ADDRESS"] = bus
+    env.update(overrides or {})
     return env
 
 
 @contextmanager
-def running_bridge(tmp_path: Path, display: str) -> Iterator[Bridge]:
-    """Start the bridge, initialise MCP; always kill it and the key logger afterwards."""
+def running_bridge(
+    tmp_path: Path, display: str, env_overrides: Mapping[str, str] | None = None
+) -> Iterator[Bridge]:
+    """Start the bridge, initialise MCP; always kill it and the key logger afterwards.
+
+    ``env_overrides`` replaces entries of the bridge's environment (O6 points the session bus
+    at a dead address).
+    """
     keylog_out = tmp_path / "keylog.jsonl"
-    env = bridge_env(tmp_path, display)
+    env = bridge_env(tmp_path, display, env_overrides)
     write_config(Path(env["XDG_CONFIG_HOME"]), display, keylog_out)
     stderr = tmp_path / "bridge.stderr"
     server = McpProcess([sys.executable, "-m", "glasshand", "serve"], env, stderr, cwd=ROOT)

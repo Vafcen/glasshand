@@ -65,6 +65,14 @@ class FakeBus:
         self.sent: list[Message] = []
         self.disconnected = 0
         self.raises: Exception | None = None
+        self.handlers: list[Callable[[Message], Any]] = []
+
+    def add_message_handler(self, handler: Callable[[Message], Any]) -> None:
+        self.handlers.append(handler)
+
+    def emit(self, msg: Message) -> None:
+        for handler in list(self.handlers):
+            handler(msg)
 
     async def call(self, msg: Message) -> Message:
         self.sent.append(msg)
@@ -100,6 +108,8 @@ def session_handler(
     address: Message | None = None, enabled: Message | None = None, reader: Message | None = None
 ) -> Handler:
     def handle(msg: Message) -> Message | None:
+        if msg.member == "AddMatch":
+            return ok("")
         if msg.member == "GetAddress":
             return address if address is not None else ok("s", ADDRESS)
         assert msg.member == "Get"
@@ -130,14 +140,15 @@ async def test_connect_reads_state_and_joins_the_atspi_bus() -> None:
     assert state == A11yState(enabled=True, screen_reader=False, available=True)
     assert bus.available
     assert connector.requested == [None, ADDRESS]
-    assert session.disconnected == 1
+    assert session.disconnected == 0  # kept open for the tripwire subscription
     members = [(m.interface, m.member) for m in session.sent]
     assert members == [
+        ("org.freedesktop.DBus", "AddMatch"),
         ("org.a11y.Bus", "GetAddress"),
         ("org.freedesktop.DBus.Properties", "Get"),
         ("org.freedesktop.DBus.Properties", "Get"),
     ]
-    assert [m.body for m in session.sent[1:]] == [
+    assert [m.body for m in session.sent[2:]] == [
         ["org.a11y.Status", "IsEnabled"],
         ["org.a11y.Status", "ScreenReaderEnabled"],
     ]
@@ -448,6 +459,248 @@ async def test_applications_without_a_bus_is_unavailable() -> None:
     assert info.value.code is ErrorCode.A11Y_UNAVAILABLE
 
 
+# -- O5/O6: the runtime tripwire --------------------------------------------------------
+
+
+def changed(value: Variant | None, invalidated: tuple[str, ...] = ()) -> Message:
+    props = {} if value is None else {"ScreenReaderEnabled": value}
+    return Message(
+        message_type=MessageType.SIGNAL,
+        path="/org/a11y/bus",
+        interface="org.freedesktop.DBus.Properties",
+        member="PropertiesChanged",
+        signature="sa{sv}as",
+        body=["org.a11y.Status", props, list(invalidated)],
+    )
+
+
+class Rig:
+    def __init__(self, reader: Message | None = None) -> None:
+        self.session = FakeBus(session_handler(reader=reader))
+        self.atspi = FakeBus(lambda _m: ok(""))
+        self.trips = 0
+        self.bus = A11yBus(0.05, Connector(self.session, self.atspi), on_trip=self.tripped)
+
+    def tripped(self) -> None:
+        self.trips += 1
+
+
+async def rig_connected() -> Rig:
+    rig = Rig()
+    assert (await rig.bus.connect()).available
+    return rig
+
+
+@sync
+async def test_connect_subscribes_before_reading_the_status() -> None:
+    rig = await rig_connected()
+    sent = [(m.member, m.body) for m in rig.session.sent]
+    assert sent[0][0] == "AddMatch"
+    (rule,) = sent[0][1]
+    assert "member='PropertiesChanged'" in rule
+    assert "arg0='org.a11y.Status'" in rule
+    assert len(rig.session.handlers) == 1
+    assert rig.bus.status_text() == "a11y: on"
+    assert not rig.bus.screen_reader_on
+
+
+@sync
+async def test_signal_turning_the_screen_reader_on_trips() -> None:
+    rig = await rig_connected()
+    rig.session.emit(changed(Variant("b", True)))
+    assert rig.bus.screen_reader_on
+    assert not rig.bus.available
+    assert rig.trips == 1
+    assert rig.bus.status_text() == "a11y: off (screen reader on)"
+    assert rig.atspi.disconnected == 1
+    assert rig.session.disconnected == 1
+
+
+@sync
+async def test_no_traffic_after_the_trip_and_nothing_is_ever_set() -> None:
+    rig = await rig_connected()
+    rig.session.emit(changed(Variant("b", True)))
+    sent_before = (len(rig.session.sent), len(rig.atspi.sent))
+    for call in (
+        rig.bus.call(":1.9", "/x", "a.B", "M"),
+        rig.bus.applications(),
+    ):
+        with pytest.raises(GlasshandError) as info:
+            await call
+        assert info.value.code is ErrorCode.A11Y_UNAVAILABLE
+    assert (len(rig.session.sent), len(rig.atspi.sent)) == sent_before
+    every = [*rig.session.sent, *rig.atspi.sent]
+    assert not [m for m in every if str(m.member).startswith("Set")]
+
+
+@sync
+async def test_trip_is_a_latch_and_fires_once() -> None:
+    rig = await rig_connected()
+    rig.session.emit(changed(Variant("b", True)))
+    rig.session.emit(changed(Variant("b", False)))  # turned off again: still latched
+    rig.session.emit(changed(Variant("b", True)))
+    assert rig.bus.screen_reader_on
+    assert rig.trips == 1
+    sent_before = len(rig.session.sent)
+    state = await rig.bus.connect()  # a reconnect does not clear it nor touch the bus
+    assert state == A11yState(enabled=None, screen_reader=True, available=False)
+    assert len(rig.session.sent) == sent_before
+
+
+@sync
+async def test_invalidated_value_fails_closed() -> None:
+    rig = await rig_connected()
+    rig.session.emit(changed(None, ("ScreenReaderEnabled",)))
+    assert rig.bus.screen_reader_on
+    assert rig.trips == 1
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        changed(Variant("b", False)),
+        changed(None),
+        changed(Variant("s", "true")),
+        changed(None, ("IsEnabled",)),
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/org/a11y/bus",
+            interface="org.freedesktop.DBus.Properties",
+            member="Other",
+        ),
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/other",
+            interface="org.freedesktop.DBus.Properties",
+            member="PropertiesChanged",
+            signature="sa{sv}as",
+            body=["org.a11y.Status", {"ScreenReaderEnabled": Variant("b", True)}, []],
+        ),
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/org/a11y/bus",
+            interface="org.freedesktop.DBus.Properties",
+            member="PropertiesChanged",
+            signature="sa{sv}as",
+            body=["org.other.Status", {"ScreenReaderEnabled": Variant("b", True)}, []],
+        ),
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/org/a11y/bus",
+            interface="org.freedesktop.DBus.Properties",
+            member="PropertiesChanged",
+        ),
+        Message(
+            message_type=MessageType.METHOD_CALL, path="/org/a11y/bus", member="PropertiesChanged"
+        ),
+    ],
+)
+@sync
+async def test_other_signals_do_not_trip(msg: Message) -> None:
+    rig = await rig_connected()
+    rig.session.emit(msg)
+    assert not rig.bus.screen_reader_on
+    assert rig.bus.available
+    assert rig.trips == 0
+
+
+@sync
+async def test_already_on_at_startup_never_joins_the_atspi_bus() -> None:
+    rig = Rig(reader=boolean(True))
+    state = await rig.bus.connect()
+    assert state == A11yState(enabled=True, screen_reader=True, available=False)
+    assert rig.bus.screen_reader_on
+    assert rig.trips == 1
+    assert rig.bus.status_text() == "a11y: off (screen reader on)"
+    assert rig.atspi.sent == []
+    assert rig.session.disconnected == 1
+    with pytest.raises(GlasshandError) as info:
+        await rig.bus.call(":1.9", "/x", "a.B", "M")
+    assert info.value.code is ErrorCode.A11Y_UNAVAILABLE
+
+
+@sync
+async def test_signal_while_the_atspi_bus_connects_wins() -> None:
+    session = FakeBus(session_handler())
+    atspi = FakeBus(lambda _m: ok(""))
+
+    async def connector(address: str | None) -> BusConnection:
+        if address is None:
+            return session
+        session.emit(changed(Variant("b", True)))  # arrives while connecting
+        return atspi
+
+    bus = A11yBus(0.05, connector)
+    state = await bus.connect()
+    assert state == A11yState(enabled=True, screen_reader=True, available=False)
+    assert not bus.available
+    assert atspi.disconnected == 1
+    assert atspi.sent == []
+
+
+@sync
+async def test_a_failing_trip_callback_does_not_undo_the_trip() -> None:
+    def boom() -> None:
+        raise OSError("disk full")
+
+    session = FakeBus(session_handler())
+    bus = A11yBus(0.05, Connector(session, FakeBus(lambda _m: ok(""))), on_trip=boom)
+    await bus.connect()
+    session.emit(changed(Variant("b", True)))
+    assert bus.screen_reader_on
+
+
+@sync
+async def test_trip_without_a_callback() -> None:
+    session = FakeBus(session_handler())
+    bus = A11yBus(0.05, Connector(session, FakeBus(lambda _m: ok(""))))
+    await bus.connect()
+    session.emit(changed(Variant("b", True)))
+    assert bus.status_text() == "a11y: off (screen reader on)"
+
+
+@sync
+async def test_refused_subscription_leaves_a11y_unavailable() -> None:
+    def handler(msg: Message) -> Message | None:
+        return err("org.freedesktop.DBus.Error.AccessDenied") if msg.member == "AddMatch" else None
+
+    session = FakeBus(handler)
+    bus = A11yBus(0.05, Connector(session, FakeBus(lambda _m: ok(""))))
+    assert await bus.connect() == UNAVAILABLE
+    assert session.disconnected == 1  # a blind tripwire means no AT-SPI at all
+
+
+@sync
+async def test_close_drops_the_session_connection_too() -> None:
+    rig = await rig_connected()
+    await rig.bus.close()
+    assert rig.session.disconnected == 1
+    assert rig.bus.status_text() == "a11y: unavailable"
+
+
+@sync
+async def test_o6_missing_bus_is_unavailable_and_nothing_is_started() -> None:
+    bus = A11yBus(0.05, Connector(None, None))
+    assert await bus.connect() == UNAVAILABLE
+    assert bus.status_text() == "a11y: unavailable"
+    with pytest.raises(GlasshandError) as info:
+        await bus.call(":1.9", "/x", "a.B", "M")
+    assert info.value.code is ErrorCode.A11Y_UNAVAILABLE
+
+
+@sync
+async def test_o6_launcher_missing_on_the_session_bus_starts_nothing() -> None:
+    def handler(msg: Message) -> Message | None:
+        if msg.member == "AddMatch":
+            return ok("")
+        return err("org.freedesktop.DBus.Error.ServiceUnknown")
+
+    session = FakeBus(handler)
+    bus = A11yBus(0.05, Connector(session, None))
+    assert await bus.connect() == UNAVAILABLE
+    assert all(m.flags & MessageFlag.NO_AUTOSTART for m in session.sent)
+
+
 # -- default connector -----------------------------------------------------------------
 
 
@@ -505,7 +758,7 @@ def test_source_has_no_property_setter() -> None:
 
 def test_every_message_member_is_a_read() -> None:
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    reads = {"GetAddress", "Get", "GetChildren", "GetConnectionUnixProcessID"}
+    reads = {"GetAddress", "Get", "GetChildren", "GetConnectionUnixProcessID", "AddMatch"}
     calls = [
         n
         for n in ast.walk(tree)
@@ -536,6 +789,12 @@ def test_status_properties_only_appear_as_get_arguments() -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and node.value in STATUS_PROPERTIES:
             parent = parents[node]
+            if isinstance(parent, ast.Assign):  # the module constants naming the properties
+                assert [t.id for t in parent.targets if isinstance(t, ast.Name)] == [
+                    "_SCREEN_READER"
+                ]
+                seen.add(node.value)
+                continue
             assert isinstance(parent, ast.Call), ast.dump(parent)
             assert isinstance(parent.func, ast.Attribute)
             assert parent.func.attr == "_read_status"

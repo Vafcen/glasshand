@@ -35,8 +35,9 @@ from typing import Final, NoReturn, Protocol
 
 from PIL import Image
 
+from glasshand.a11y.bus import A11yBus
 from glasshand.config import Config, ConfigError, load_config
-from glasshand.errors import GlasshandError
+from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.guardian.cleanup import release_everything
 from glasshand.guardian.journal import (
     Connection,
@@ -50,7 +51,7 @@ from glasshand.guardian.supervisor import exit_on_guardian_eof, set_parent_death
 from glasshand.input.keyboard import Keyboard
 from glasshand.input.pointer import Pointer
 from glasshand.security import nonet
-from glasshand.security.audit import AuditLog
+from glasshand.security.audit import AuditLog, SecurityEvent
 from glasshand.security.ratelimit import RateLimiter
 from glasshand.server.app import App, Services, is_allowed_window, rate_limits, serve_stdio
 from glasshand.server.changes import Thumbnail
@@ -178,6 +179,11 @@ def build_app(
         )
 
     thumbs = screenshots()
+    audit = AuditLog()
+
+    def tripwire() -> None:
+        audit.record_security(SecurityEvent.TRIPWIRE, "a11y", result=ErrorCode.A11Y_UNAVAILABLE)
+
     services = Services(
         config=config,
         desktop=desktop,
@@ -187,13 +193,14 @@ def build_app(
         thumbnail=lambda monitor: thumbnail_of(thumbs, monitor),
         guardian=journal,
         launcher=Launcher(display, os.environ),
-        audit=AuditLog(),
+        audit=audit,
         limiter=RateLimiter(rate_limits(config.limits)),
         stop_file=stop_file_path(),
         screen_locked=screen_locked,
         clock=time.monotonic,
         sleep=time.sleep,
         notices=tuple(notices),
+        a11y=A11yBus(config.limits.atspi_call_timeout_s, on_trip=tripwire),
     )
     return App(services)
 

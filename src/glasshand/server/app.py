@@ -171,6 +171,16 @@ class Launcher(Protocol):
     def start(self, app: AppConfig) -> None: ...
 
 
+class A11yHealth(Protocol):
+    """The AT-SPI client's life cycle and its ``status`` text (``a11y/bus.py``)."""
+
+    async def connect(self) -> object: ...
+
+    async def close(self) -> None: ...
+
+    def status_text(self) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Services:
     """Everything the tools act through."""
@@ -192,6 +202,8 @@ class Services:
     sleep: Callable[[float], None]
     notices: tuple[str, ...] = ()
     """Startup warnings shown by ``status`` (e.g. a stop hotkey that could not be grabbed)."""
+    a11y: A11yHealth | None = None
+    """The AT-SPI client; ``None`` reports ``a11y: unavailable`` (O6)."""
 
 
 def app_for_window(config: Config, window: WindowSnapshot) -> AppConfig | None:
@@ -490,6 +502,16 @@ class App:
 
     # -- status and windows ------------------------------------------------------------
 
+    async def start_a11y(self) -> None:
+        """Join the AT-SPI bus (read only); a missing bus leaves ``a11y: unavailable`` (O6)."""
+        if self._s.a11y is not None:
+            await self._s.a11y.connect()
+
+    async def stop_a11y(self) -> None:
+        """Drop the AT-SPI connections."""
+        if self._s.a11y is not None:
+            await self._s.a11y.close()
+
     async def _status(self, args: Mapping[str, Any]) -> list[Any]:
         _only(args, frozenset(), "status")
         layout = self._s.desktop.layout()
@@ -508,6 +530,7 @@ class App:
         stopped, active = self._flags()
         parts.append(f"stopped: {stopped}")
         parts.append(f"user active: {active}")
+        parts.append(self._s.a11y.status_text() if self._s.a11y else "a11y: unavailable")
         parts.extend(f"warning: {sanitize(n, 120)}" for n in self._s.notices)
         return _text(" · ".join(parts))
 
@@ -1009,5 +1032,9 @@ def build_server(app: App) -> Server[Any]:
 async def serve_stdio(app: App) -> None:
     """Serve ``app`` over this process's stdin/stdout until the client closes stdin."""
     server = build_server(app)
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+    await app.start_a11y()
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(read_stream, write_stream, server.create_initialization_options())
+    finally:
+        await app.stop_a11y()

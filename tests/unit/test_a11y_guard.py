@@ -1,7 +1,9 @@
+import time
 from pathlib import Path
 
 import pytest
 from tests.a11y_guard import (
+    FlipAllowance,
     a11y_schemas,
     diff_snapshots,
     find_forbidden_dbus_calls,
@@ -146,3 +148,54 @@ def test_scan_exempts_screen_reader_name_only_in_a11y_bus(tmp_path: Path) -> Non
     bus.write_text("NAME = 'ScreenReaderEnabled'\nimport gi\n")
     findings = scan_source_tree(tmp_path)
     assert findings == ["glasshand/a11y/bus.py:2: import gi"]
+
+
+# -- the narrow O5 allowance -----------------------------------------------------------------
+
+IS_ENABLED_SET = A11Y_SET.replace("ScreenReaderEnabled", "IsEnabled")
+STRING_SET = A11Y_SET.replace("boolean true", 'string "yes"')
+OTHER_SENDER_SET = A11Y_SET.replace("sender=:1.50", "sender=:1.99")
+OTHER_DEST_SET = A11Y_SET.replace("destination=org.a11y.Bus", "destination=org.example.Bus")
+
+
+def allowance(sender: str = ":1.50") -> FlipAllowance:
+    flip = FlipAllowance()
+    flip.begin(sender)
+    return flip
+
+
+def test_no_allowance_by_default() -> None:
+    assert len(find_forbidden_dbus_calls(A11Y_SET, None)) == 1
+    assert len(find_forbidden_dbus_calls(A11Y_SET, FlipAllowance())) == 1
+
+
+def test_allowance_excuses_the_registered_test_connection_flip() -> None:
+    assert find_forbidden_dbus_calls(A11Y_SET, allowance()) == []
+    assert find_forbidden_dbus_calls(A11Y_SET.replace("true", "false"), allowance()) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [IS_ENABLED_SET, STRING_SET, OTHER_SENDER_SET, OTHER_DEST_SET],
+    ids=["IsEnabled", "not-a-bool", "other-sender", "other-destination"],
+)
+def test_allowance_is_narrow(text: str) -> None:
+    assert len(find_forbidden_dbus_calls(text, allowance())) == 1
+
+
+def test_allowance_without_a_value_is_refused() -> None:
+    truncated = "\n".join(A11Y_SET.splitlines()[:3]) + "\n"
+    assert len(find_forbidden_dbus_calls(truncated, allowance())) == 1
+
+
+def test_dconf_writes_are_excused_only_inside_the_window() -> None:
+    flip = FlipAllowance()
+    flip.begin(":1.50")
+    inside = DCONF_WRITE.replace("time=1700000000.1", f"time={time.time() + 0.2}")
+    assert find_forbidden_dbus_calls(inside, flip) == []
+    flip.end()
+    assert find_forbidden_dbus_calls(inside, flip) == []
+    late = DCONF_WRITE.replace("time=1700000000.1", f"time={time.time() + 60}")
+    assert len(find_forbidden_dbus_calls(late, flip)) == 1
+    assert len(find_forbidden_dbus_calls(DCONF_WRITE, flip)) == 1  # long before the window
+    assert len(find_forbidden_dbus_calls(DCONF_WRITE.replace("time=1700000000.1 ", ""), flip)) == 1

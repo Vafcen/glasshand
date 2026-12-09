@@ -8,6 +8,14 @@ member. Tests inspect this file's AST to keep it that way.
 Nothing here starts anything: every message carries ``NO_AUTOSTART``, so an absent bus
 launcher or an absent application stays absent. A missing AT-SPI bus simply yields
 ``available=False`` (O6) and ``A11Y_UNAVAILABLE`` for the a11y features.
+
+Runtime tripwire (O5, THREAT_MODEL.md §5.2): ``connect`` keeps its session-bus connection and
+subscribes (``AddMatch``, a read) to ``PropertiesChanged`` of ``org.a11y.Status`` *before* it
+reads the status, so no change is missed. If ``ScreenReaderEnabled`` is, or becomes, true (or
+its value is invalidated and so unknown), the client latches ``screen_reader_on``, drops both
+connections and refuses every later ``call`` with ``A11Y_UNAVAILABLE`` without sending
+anything. The latch never resets in this process and nothing is ever reverted. A signal that
+trips it needs no trust in its sender: tripping only turns accessibility *off*.
 """
 
 import asyncio
@@ -36,6 +44,20 @@ _REGISTRY_ROOT = "/org/a11y/atspi/accessible/root"
 _ACCESSIBLE_INTERFACE = "org.a11y.atspi.Accessible"
 _DAEMON_NAME = "org.freedesktop.DBus"
 _DAEMON_PATH = "/org/freedesktop/DBus"
+_PROPERTIES_CHANGED = "PropertiesChanged"
+_SCREEN_READER = "ScreenReaderEnabled"
+_STATUS_MATCH = (
+    f"type='signal',sender='{_BUS_NAME}',interface='{_PROPERTIES_INTERFACE}',"
+    f"member='{_PROPERTIES_CHANGED}',path='{_BUS_PATH}',arg0='{_STATUS_INTERFACE}'"
+)
+"""Only this one signal is subscribed to."""
+
+STATUS_ON = "a11y: on"
+STATUS_UNAVAILABLE = "a11y: unavailable"
+STATUS_SCREEN_READER = "a11y: off (screen reader on)"
+
+_CHANGED_BODY_LEN = 3
+"""``PropertiesChanged`` carries (interface, changed, invalidated)."""
 
 _WRITE_PREFIX = "Set"
 """Members starting with this are refused by ``A11yBus.call`` (property and AT-SPI setters)."""
@@ -58,6 +80,8 @@ class BusConnection(Protocol):
     async def call(self, msg: Message) -> Message: ...
 
     def disconnect(self) -> None: ...
+
+    def add_message_handler(self, handler: Callable[[Message], Any]) -> None: ...
 
 
 Connector = Callable[[str | None], Awaitable[BusConnection]]
@@ -131,20 +155,37 @@ class A11yBus:
         call_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
         connector: Connector = connect_dbus,
         exe_lookup: Callable[[int | None], str | None] = exe_of,
+        on_trip: Callable[[], None] | None = None,
     ) -> None:
         self._timeout = call_timeout_s
         self._connector = connector
         self._exe_lookup = exe_lookup
+        self._on_trip = on_trip
         self._bus: BusConnection | None = None
+        self._session: BusConnection | None = None
+        self._screen_reader_on = False
 
     @property
     def available(self) -> bool:
-        """Whether the AT-SPI bus is connected."""
+        """Whether the AT-SPI bus is connected (never after the tripwire fired)."""
         return self._bus is not None
 
+    @property
+    def screen_reader_on(self) -> bool:
+        """Latched: the screen reader was on at startup or came on while the bridge ran."""
+        return self._screen_reader_on
+
+    def status_text(self) -> str:
+        """The ``a11y:`` part of the ``status`` tool."""
+        if self._screen_reader_on:
+            return STATUS_SCREEN_READER
+        return STATUS_ON if self.available else STATUS_UNAVAILABLE
+
     async def connect(self) -> A11yState:
-        """Read the bus address and the two status properties, then join the AT-SPI bus."""
+        """Subscribe to the status signal, read the status, then join the AT-SPI bus."""
         await self.close()
+        if self._screen_reader_on:  # the latch outlives every reconnect
+            return A11yState(enabled=None, screen_reader=True, available=False)
         try:
             return await self._connect()
         except Exception:  # an absent or broken bus is not fatal (O6)
@@ -154,16 +195,65 @@ class A11yBus:
 
     async def _connect(self) -> A11yState:
         session = await self._connector(None)
-        try:
-            address = await self._bus_address(session)
-            if address is None:
-                return UNAVAILABLE
-            enabled = await self._read_status(session, "IsEnabled")
-            screen_reader = await self._read_status(session, "ScreenReaderEnabled")
-        finally:
-            session.disconnect()
+        self._session = session  # from here on ``close`` releases it
+        session.add_message_handler(self._on_message)
+        reply = await self._send(
+            session,
+            _read_only_call(
+                _DAEMON_NAME, _DAEMON_PATH, _DAEMON_NAME, "AddMatch", "s", [_STATUS_MATCH]
+            ),
+        )
+        if reply.message_type is not MessageType.METHOD_RETURN:  # blind tripwire: stay off
+            msg = f"AddMatch refused: {reply.error_name}"
+            raise RuntimeError(msg)
+        address = await self._bus_address(session)
+        if address is None:
+            await self.close()
+            return UNAVAILABLE
+        enabled = await self._read_status(session, "IsEnabled")
+        screen_reader = await self._read_status(session, _SCREEN_READER)
+        if screen_reader is True:  # already on at startup: AT-SPI is never used
+            self._trip("on at startup")
+            return A11yState(enabled=enabled, screen_reader=True, available=False)
         self._bus = await self._connector(address)
+        if self._screen_reader_on:  # the signal arrived while the AT-SPI bus was connecting
+            await self.close()
+            return A11yState(enabled=enabled, screen_reader=True, available=False)
         return A11yState(enabled=enabled, screen_reader=screen_reader, available=True)
+
+    def _on_message(self, msg: Message) -> None:
+        """Message handler of the session connection: only the status signal matters."""
+        if (
+            msg.message_type is not MessageType.SIGNAL
+            or msg.member != _PROPERTIES_CHANGED
+            or msg.path != _BUS_PATH
+            or len(msg.body) < _CHANGED_BODY_LEN
+            or msg.body[0] != _STATUS_INTERFACE
+        ):
+            return
+        changed, invalidated = msg.body[1], msg.body[2]
+        if _SCREEN_READER in invalidated:  # value unknown: fail closed
+            self._trip("invalidated")
+        elif isinstance(changed, dict) and _SCREEN_READER in changed:
+            value = getattr(changed[_SCREEN_READER], "value", None)
+            if value is True:
+                self._trip("turned on")
+
+    def _trip(self, why: str) -> None:
+        """Latch, drop every connection (synchronously, so nothing more is sent), then notify."""
+        if self._screen_reader_on:
+            return
+        self._screen_reader_on = True
+        _LOG.warning("ScreenReaderEnabled is %s: all AT-SPI traffic stopped", why)
+        for conn in (self._bus, self._session):
+            if conn is not None:
+                conn.disconnect()
+        self._bus = self._session = None
+        if self._on_trip is not None:
+            try:
+                self._on_trip()
+            except Exception:  # the tripwire has already done its job
+                _LOG.exception("tripwire callback failed")
 
     async def _bus_address(self, session: BusConnection) -> str | None:
         reply = await self._send(
@@ -212,6 +302,8 @@ class A11yBus:
         """
         if member.startswith(_WRITE_PREFIX):
             raise GlasshandError(ErrorCode.INVALID_ARGS, f"{member} is a write; refused")
+        if self._screen_reader_on:
+            raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "a screen reader is on; AT-SPI is off")
         bus = self._bus
         if bus is None:
             raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "the AT-SPI bus is not available")
@@ -304,10 +396,12 @@ class A11yBus:
         return None if exe is None else exe.endswith(_SHELL_NAME)
 
     async def close(self) -> None:
-        """Drop the AT-SPI bus connection. Safe to call twice."""
-        bus, self._bus = self._bus, None
-        if bus is not None:
-            bus.disconnect()
+        """Drop the connections (not the latch). Safe to call twice."""
+        bus, session = self._bus, self._session
+        self._bus = self._session = None
+        for conn in (bus, session):
+            if conn is not None:
+                conn.disconnect()
 
 
 def _parse_refs(body: list[Any]) -> list[AppRef]:

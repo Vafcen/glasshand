@@ -5,6 +5,7 @@ replaced. The real path is covered by the Xvfb end-to-end tests.
 """
 
 import contextlib
+import json
 import os
 import signal
 import socket
@@ -17,6 +18,7 @@ from typing import Any, NoReturn
 import pytest
 from PIL import Image
 
+from glasshand.a11y.bus import A11yBus
 from glasshand.config import AppConfig, Config, ConfigError
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.security import nonet
@@ -229,6 +231,16 @@ def test_build_app_wires_real_services(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert isinstance(app, App)
     services = app._s
     assert services.notices == ("a notice",)
+    assert isinstance(services.a11y, A11yBus)
+    trip = services.a11y._on_trip  # the tripwire's audit callback
+    assert trip is not None
+    trip()
+    line = json.loads(services.audit.path.read_text().splitlines()[-1])
+    assert (line["level"], line["event"], line["result"]) == (
+        "security",
+        "tripwire",
+        "A11Y_UNAVAILABLE",
+    )
     assert services.stop_file == tmp_path / "run" / "glasshand" / "STOP"
     services.thumbnail("m1")
     assert captured == ["m1"]

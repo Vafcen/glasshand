@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
 import os
@@ -434,6 +435,7 @@ def test_status_line(world: World) -> None:
     assert text == (
         f"glasshand {__version__} · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · "
         'focus w1 "gedit" on m1 (allowed) · stopped: no · user active: no · '
+        "a11y: unavailable · "
         "warning: stop hotkey 'ctrl+alt+shift+End' not grabbed: another client holds it"
     )
     assert world.audit()[-1]["tool"] == "status"
@@ -1188,3 +1190,44 @@ def test_click_on_a_frame_belongs_to_that_window(world: World) -> None:
     result = act(world, [{"click": [x, y]}])
     assert f"APP_NOT_ALLOWED: {framed.id} is not allowed" in text_of(result)
     assert world.mouse.calls == []
+
+
+class FakeA11y:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.events: list[str] = []
+
+    async def connect(self) -> object:
+        self.events.append("connect")
+        return None
+
+    async def close(self) -> None:
+        self.events.append("close")
+
+    def status_text(self) -> str:
+        return self.text
+
+
+def test_status_reports_the_a11y_state(world: World) -> None:
+    app = world.app()
+    app._s = dataclasses.replace(app._s, a11y=FakeA11y("a11y: off (screen reader on)"))
+    assert " · a11y: off (screen reader on)" in text_of(call(app, "status"))
+
+
+def test_serve_stdio_connects_and_closes_the_a11y_client(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @contextlib.asynccontextmanager
+    async def closed_stdio() -> AsyncIterator[tuple[Any, Any]]:
+        send_in, receive_in = anyio.create_memory_object_stream[Any](1)
+        send_out, receive_out = anyio.create_memory_object_stream[Any](1)
+        await send_in.aclose()
+        async with receive_in, send_out, receive_out:
+            yield receive_in, send_out
+
+    monkeypatch.setattr(appmod, "stdio_server", closed_stdio)
+    app = world.app()
+    fake = FakeA11y("a11y: on")
+    app._s = dataclasses.replace(app._s, a11y=fake)
+    anyio.run(appmod.serve_stdio, app)
+    assert fake.events == ["connect", "close"]
