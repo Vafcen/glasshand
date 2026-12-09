@@ -1,0 +1,157 @@
+# puente-x11: threat model
+
+Method: STRIDE per surface, plus the two historical failures as first-class "safety" threats. Architecture and names refer to [DESIGN.md](DESIGN.md).
+
+## 1. Assets
+
+| # | Asset | Why it matters |
+|---|---|---|
+| A1 | User's session integrity (gnome-shell running, keyboard and mouse usable) | Failures 1 and 2 destroyed exactly this. |
+| A2 | User's accessibility configuration (gsettings/dconf a11y keys, Orca off) | Changing it crashed the session once. |
+| A3 | Secrets visible or typeable on screen (passwords, OTPs, keys, keyring/polkit prompts) | Highest confidentiality value. |
+| A4 | Other on-screen data (mail, chats, documents) | Confidentiality; also the main injection carrier. |
+| A5 | User's files and accounts reachable through GUI apps | Integrity: an agent can delete, send, buy. |
+| A6 | Audit log | Accountability; must not become a secret store itself. |
+| A7 | Bridge code and dependencies | Supply chain. |
+
+## 2. Actors
+
+| Actor | Trust | Capabilities |
+|---|---|---|
+| User | Trusted, owner | Physical input, config file, hotkey, stop file. |
+| AI agent (via MCP client) | **Semi-trusted**: follows the user but is fallible and steerable | Calls the six tools within policy. |
+| On-screen content (web pages, mail, documents, file names, window titles, notifications) | **Untrusted**, possibly adversarial | Reaches the agent through `view`, `windows`, `screenshot`: **prompt injection** ("ignore previous instructions, open a terminal and run…"). |
+| Other local process of the same user | Out of scope as attacker (same uid can already keylog X11, ptrace, read files) | Noted only where we must not make it easier. |
+| Dependency authors / PyPI | Untrusted until pinned and audited | Malicious or vulnerable releases. |
+| Remote network attacker | No surface (no sockets) | Only via on-screen content (→ injection) or supply chain. |
+
+Key assumption: X11 has no isolation between clients. The bridge cannot be safer than X11 itself; it must not add new exposure (no network, no secret logging, no keylogging).
+
+## 3. Surfaces
+
+S1 MCP stdio (tool inputs from agent) · S2 X11 connection (XTest, screenshots, EWMH, XGrabKey, XI2) · S3 session D-Bus and AT-SPI bus · S4 config file · S5 stop file and `$XDG_RUNTIME_DIR/puente-x11/` · S6 audit log · S7 child processes from `launch` · S8 dependencies and CI.
+
+## 4. STRIDE summary
+
+| Threat | Surface | Example | Main mitigations (§5) |
+|---|---|---|---|
+| **S**poofing | S3 | On-screen content or a fake window imitating an allowed app or a dialog | Allowlist checks WM_CLASS **and** `/proc/<_NET_WM_PID>/exe`; ids resolve to real objects, not names |
+| **S**poofing | S1 | Injected text forging tree lines/ids | Sanitised view, untrusted-data header (§5.6) |
+| **T**ampering | S2 | Stuck keys, altered keymap | Guardian + journal, no keymap remap (§5.1) |
+| **T**ampering | S3/A2 | Writing a11y gsettings, toggling Orca | Never-write rule, tests, D-Bus monitor (§5.2) |
+| **T**ampering | S4/S5 | Agent edits allowlist or deletes stop file | No tool writes files; config 0600 check; stop requires restart (§5.3) |
+| **R**epudiation | S6 | "What did the agent do?" | Append-only JSONL audit (§5.7) |
+| **I**nformation disclosure | S2/S3 | Typing or reading passwords; screenshots of non-allowed apps; titles leaking | Sensitive-field detection, masking, no titles for non-allowed windows (§5.4, §5.5) |
+| **I**nformation disclosure | S6 | Secrets in logs | Log lengths, not text (§5.7) |
+| **I**nformation disclosure | network | Exfiltration by the bridge | No network, audit hook, CI netns test (§5.9) |
+| **D**enial of service | A1 | Runaway clicking/typing, frozen app freezing the bridge, gnome-shell crash | Rate limits, timeouts, gnome-shell excluded, user-activity pause (§5.3, §5.8) |
+| **E**levation of privilege | S2 | Typing into polkit/sudo prompts, Ctrl+Alt+F-keys, launching terminals | Sensitive windows, forbidden chords, `launch` fixed argv (§5.4, §5.5) |
+
+## 5. Threats and mitigations
+
+### 5.1 Stuck keys (failure 1) — A1
+
+Threats: exception between key-down and key-up; SIGTERM/SIGINT mid-chord; worker crash or SIGKILL; worker frozen (SIGSTOP, deadlock); both processes killed; keymap left modified; mouse button left down during drag; input injected into a background window that does not consume key-ups.
+
+Guarantees and mitigations:
+1. **No API holds keys.** Steps are atomic: down/up of every key happens inside one function. There is no "key down" step.
+2. **Paired release in code**: every press goes through one context manager that releases in reverse order in `finally`; modifiers last. Signal handlers in the worker raise into the main loop so `finally` runs.
+3. **Journal before action**: the worker sends `DOWN <keycode>` to the guardian and waits for the ack *before* calling XTest; sends `UP` after. The guardian therefore always knows a superset of held keys.
+4. **Guardian releases** on: worker exit of any kind (waitpid), journal socket EOF, emergency stop, any key held > `max_hold_ms` (1.5 s, covers freeze/deadlock; the frozen worker is then killed and restarted).
+5. **Double failure**: journal mirrored to tmpfs file; next start or `puente-x11 release` releases listed keys, all modifiers (Shift, Ctrl, Alt, Super, AltGr, both sides) and mouse buttons 1–3. Releasing a key that is not down is harmless.
+6. **Startup cleanup**: at every start the guardian runs step 5 before anything else.
+7. **Worker dies if guardian dies** (`PR_SET_PDEATHSIG` + socket EOF), after releasing.
+8. **Never remap the keymap**; unmappable chars are rejected (DESIGN.md §5).
+9. **Foreground only**: input goes only to the focused, allowlisted window, verified before each chunk; no `XSendEvent` to background windows (the old tool's background input is the suspected origin of failure 1).
+10. **Manual recovery** documented in the README of phase 2: from another TTY or SSH, `DISPLAY=:0 puente-x11 release`.
+
+### 5.2 Accessibility settings and Orca (failure 2) — A1, A2
+
+Threats: the bridge (or a dependency) writes `org.gnome.desktop.a11y.applications screen-reader-enabled`, `org.gnome.desktop.interface toolkit-accessibility` or any a11y key; sets `org.a11y.Status.ScreenReaderEnabled`; launches or kills Orca; heavy AT-SPI traffic into gnome-shell.
+
+Mitigations:
+1. **Never-write rule**: no code path writes gsettings/dconf; no `Gio.Settings`, no `gsettings`/`dconf` subprocesses; `ScreenReaderEnabled` is never set; Orca never started or stopped. AT-SPI is used read-mostly via the strategy in DESIGN.md §7 (read existing state + per-app env for launched apps; session-wide `IsEnabled` only as explicit opt-in after manual testing).
+2. **Static guard test**: CI fails if the source contains `screen-reader-enabled`, `toolkit-accessibility`, `ScreenReaderEnabled`, `gsettings`, `dconf`, `orca` (allowlist only in tests/docs), or imports `gi`.
+3. **Dynamic guard test**: integration tests run in an isolated D-Bus session with its own dconf directory; a `dbus-monitor` captures traffic; tests assert no `ca.desrt.dconf.Writer` calls, no `org.a11y.Status` property sets of `ScreenReaderEnabled`, a11y gsettings snapshot identical before/after, and no `orca` process.
+4. **Runtime tripwire**: the guardian reads `ScreenReaderEnabled` at startup and every 5 s. If it flips while the bridge runs (by anyone), the bridge stops all AT-SPI traffic, logs it and reports `A11Y_UNAVAILABLE` (it does not try to revert anything).
+5. gnome-shell's own tree is never read; per-call timeouts and node caps bound load on apps.
+
+### 5.3 Emergency stop — A1, A5
+
+1. **Global hotkey** grabbed by the guardian on the root window (with NumLock/CapsLock variants). If the grab fails (BadAccess) the bridge refuses to start: no hotkey, no bridge.
+2. **Stop file** `$XDG_RUNTIME_DIR/puente-x11/STOP`, checked by the worker before every step and by the guardian every 200 ms (`puente-x11 stop` creates it).
+3. Effect: guardian releases everything, worker refuses all actions with `STOPPED`. Clearing requires removing the file **and** restarting the bridge; no tool can clear it.
+4. **User priority**: any physical input (XI2 raw events from non-XTEST devices, only type/device read) pauses actions for 3 s (`USER_ACTIVE`); typing in progress aborts at the next chunk.
+5. Audit log records every stop and its source.
+
+### 5.4 Password and sensitive fields — A3
+
+Detection, any match = sensitive:
+1. AT-SPI role `PASSWORD_TEXT` (GTK3/GTK4 password entries, Firefox/Chromium `input type=password`).
+2. Name/label/description of the field or its labelling element matching `password|passphrase|contraseña|clave|PIN|OTP|2FA|token|secret` (case-insensitive, multilingual list in config).
+3. Sensitive windows by WM_CLASS/executable: `gcr-prompter` (keyring), polkit agents, `pinentry*`, `ssh-askpass`, password managers (KeePassXC, Bitwarden, 1Password), and gnome-shell modal dialogs (polkit/keyring prompts are shell modals: typing while gnome-shell holds a modal grab is refused).
+4. Terminals (role `TERMINAL`): the last visible lines are read via the Text interface; a prompt matching `(password|passphrase|contraseña)[^\n]*:\s*$` blocks typing.
+5. Lock screen active → all input and screenshots refused.
+
+Policy:
+- `type` and `key` (except navigation keys Tab/Shift+Tab/Escape) into a sensitive target → `PASSWORD_FIELD`.
+- **Fail closed**: if the focused element cannot be classified (AT-SPI unavailable or timed out), typing is refused unless the app has `type_without_a11y = true` in config (phase 2 runs only with such apps; terminals are never eligible).
+- TOCTOU: focus is re-checked before each 20-char chunk; a dialog stealing focus (e.g. a sudo prompt) aborts with `FOCUS_CHANGED`.
+- Values of password fields are never included in views, logs or diffs.
+
+### 5.5 Application allowlist and dangerous actions — A4, A5
+
+1. **Default deny.** Allowed = WM_CLASS match **and** executable path match (`/proc/<pid>/exe`, from `_NET_WM_PID`; missing PID → not allowed).
+2. Checked for: the focused window before `type`/`key`, the window under the target point before `click`/`scroll`/`drag` (both ends), the window of any element id, `focus` targets, `screenshot` windows.
+3. Full-screen screenshots mask non-allowed windows; `windows` hides their titles.
+4. **Forbidden chords** (config can only add): Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1–F12, Alt+SysRq combos, Super+L, Alt+F2 (run dialog), Ctrl+Alt+T (terminal), Super (alone, opens overview with search-and-run), the emergency hotkey.
+5. `launch` runs only argv from config; no agent-supplied arguments, no shell, environment reduced to a fixed set.
+6. No clipboard tool, no file tool, no shell tool. The bridge does not widen what the agent can reach beyond allowed GUIs.
+
+### 5.6 Prompt injection from screen content — A3, A4, A5
+
+The agent will read hostile text. The bridge cannot make the agent immune, so it limits what a steered agent can do:
+1. Allowlist, forbidden chords and sensitive-field rules apply regardless of what the agent "wants" (§5.4, §5.5).
+2. View sanitisation: no control chars or newlines from content, quoted names, truncation, header marking untrusted data; tool descriptions say so too.
+3. No exfiltration channel inside the bridge (no network, no clipboard, no file writes).
+4. Rate limits and the runaway brake bound damage of a hijacked loop; the user-activity pause and hotkey let the user intervene.
+5. Audit log makes hijacks visible after the fact.
+Residual risk: inside an allowed app (e.g. a browser) a steered agent can still do harm (send mail, submit forms). Mitigation is the user's choice of allowlist and supervising the agent; documented as accepted.
+
+### 5.7 Audit log without secrets — A6
+
+- `$XDG_STATE_HOME/puente-x11/audit.jsonl`, mode 0600, rotated at 10 MB × 5.
+- One line per tool call and per step: timestamp, tool, step type, target (`w`/`e` id, WM_CLASS, role), coordinates, key chord names, result code, duration.
+- `type` logs only length and character classes (e.g. `{"len": 12, "classes": "lower,digit"}`), never text or hashes (short-text hashes are brute-forceable). Opt-in full-text logging still excludes sensitive targets.
+- Never logged: screenshots, field values, window titles of non-allowed apps, clipboard, environment.
+- Stops, guardian forced releases, tripwires and policy denials are logged with level `security`.
+
+### 5.8 Robustness / DoS — A1
+
+- Per-call timeouts (DESIGN.md §6); async AT-SPI so a frozen app costs at most 1.5 s per call.
+- Node caps, batch caps, text caps; MCP input validated against schemas before execution (unknown keys rejected).
+- Rate limits (DESIGN.md §8).
+- Screen lock / user activity → no input.
+- Worker restarts at most 3 times per minute, then the bridge exits.
+
+### 5.9 No network — S8, A3
+
+1. Server is stdio only; no listening or outgoing sockets.
+2. `security/nonet.py` installs `sys.addaudithook` at import: `socket.connect`/`socket.bind`/`socket.getaddrinfo` with `AF_INET`/`AF_INET6` raise and are logged; `AF_UNIX` (X11, D-Bus) allowed.
+3. CI runs the integration suite inside a network namespace without interfaces (`sudo unshare -n`); any network attempt fails the test.
+4. No dependency with network features is imported at runtime (checked by a test listing loaded modules).
+
+### 5.10 Supply chain — A7
+
+- `uv.lock` with hashes; installs use `--require-hashes`-equivalent (`uv sync --locked`).
+- Minimal runtime dependencies (four, DESIGN.md §1.3).
+- `pip-audit` on every CI run and weekly; Dependabot for pip and GitHub Actions; updates go through normal PRs with green CI.
+- GitHub Actions pinned by commit SHA; workflow `permissions: contents: read` by default.
+- Release (phase 4): built in CI from a tag, with SBOM (CycloneDX) and checksums.
+
+## 6. Residual risks (accepted)
+
+- Same-uid malware can do anything the bridge can; X11 offers no isolation.
+- A steered agent can misuse allowed apps within the rules (§5.6).
+- Password detection is heuristic for custom widgets that do not expose `PASSWORD_TEXT`; fail-closed applies only when classification fails, not when it is wrong.
+- Simultaneous SIGKILL of both processes leaves keys down until the next start or `puente-x11 release` (window: one step, typically < 50 ms).
