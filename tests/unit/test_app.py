@@ -1,0 +1,1154 @@
+"""Unit tests for server/app.py: dispatch, gate order, batch error format, audit, schema budget."""
+
+import asyncio
+import contextlib
+import json
+import math
+import os
+import sys
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import anyio
+import mcp_types as types
+import pytest
+from mcp import Client
+from PIL import Image
+from tests.mcp_stdio import McpProcess
+
+from glasshand import __version__
+from glasshand.config import AppConfig, Config, Hotkeys, Limits, Policy
+from glasshand.errors import ErrorCode, GlasshandError
+from glasshand.guardian.journal import GuardianState, JournalError
+from glasshand.input.keyboard import BeforeChunk, FocusCheck
+from glasshand.security.audit import AuditLog
+from glasshand.security.policy import WindowInfo
+from glasshand.security.ratelimit import LimitKind, RateLimiter
+from glasshand.server import app as appmod
+from glasshand.server.app import (
+    App,
+    Services,
+    app_for_window,
+    build_server,
+    is_allowed_window,
+    parse_step,
+    rate_limits,
+)
+from glasshand.server.changes import Thumbnail
+from glasshand.server.schemas import TOOLS
+from glasshand.x11.capture import Screenshot, ScreenshotMeta
+from glasshand.x11.connection import Geometry, MonitorInfo
+from glasshand.x11.monitors import MonitorLayout
+from glasshand.x11.windows import WindowSnapshot
+
+SCHEMA_TOKEN_BUDGET = 700
+CHARS_PER_TOKEN = 3.0
+"""Token approximation for the schema budget: one token per 3 characters of compact JSON.
+
+DESIGN.md §3 estimates ~4 characters per token for prose; tool schemas are JSON, dense in
+punctuation and short identifiers that tokenise worse, so 3 is used to stay on the safe side
+(it over-counts the prose descriptions)."""
+
+GEDIT = AppConfig("gedit", "gedit", "/usr/bin/gedit", ("/usr/bin/gedit",), type_without_a11y=True)
+FIREFOX = AppConfig("firefox", "firefox", "/usr/lib/firefox/firefox", ("/usr/bin/firefox",))
+LAYOUT = MonitorLayout.build(
+    (
+        MonitorInfo("DP-0", True, 0, 0, 2560, 1440),
+        MonitorInfo("DP-3", False, 315, 1440, 1920, 1080),
+    ),
+    Geometry(0, 0, 2560, 2520),
+)
+
+
+def window(  # noqa: PLR0913 - test factory
+    wid: str,
+    xid: int,
+    cls: str,
+    exe: str,
+    geometry: Geometry,
+    *,
+    monitor: str = "m1",
+    active: bool = False,
+    pid: int | None = 100,
+) -> WindowSnapshot:
+    info = WindowInfo(cls, cls, exe, pid, None)
+    return WindowSnapshot(wid, xid, info, geometry, monitor, active)
+
+
+EDITOR = window("w1", 11, "gedit", "/usr/bin/gedit", Geometry(100, 100, 800, 600), active=True)
+BROWSER = window("w2", 12, "firefox", "/usr/lib/firefox/firefox", Geometry(1000, 100, 800, 600))
+TERMINAL = window("w3", 13, "xterm", "/usr/bin/xterm", Geometry(1500, 300, 600, 400))
+VAULT = window("w4", 14, "gedit", "/usr/bin/gedit", Geometry(100, 800, 300, 200))
+VAULT = replace(VAULT, info=replace(VAULT.info, is_shell_modal=True))
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@dataclass
+class FakeDesktop:
+    stacked: list[WindowSnapshot] = field(default_factory=lambda: [EDITOR, BROWSER, TERMINAL])
+    focus: str | None = "w1"
+    titles: dict[str, str] = field(
+        default_factory=lambda: {
+            "w1": "notes.txt - gedit",
+            "w2": "Docs — Firefox",
+            "w3": "secret shell",
+            "w4": "Unlock",
+        }
+    )
+    activated: list[str] = field(default_factory=list)
+    xid_override: int | None = None
+    on_windows: Callable[[], None] | None = None
+
+    def layout(self) -> MonitorLayout:
+        return LAYOUT
+
+    def windows(self) -> tuple[WindowSnapshot, ...]:
+        if self.on_windows is not None:
+            self.on_windows()
+        return tuple(replace(w, active=w.id == self.focus) for w in self.stacked)
+
+    def focused(self) -> WindowSnapshot | None:
+        return next((w for w in self.windows() if w.id == self.focus), None)
+
+    def active_xid(self) -> int | None:
+        if self.xid_override is not None:
+            return self.xid_override
+        focused = self.focused()
+        return None if focused is None else focused.xid
+
+    def title(self, window: WindowSnapshot) -> str | None:
+        return self.titles.get(window.id)
+
+    def activate(self, window_id: str) -> None:
+        self.activated.append(window_id)
+        self.focus = window_id
+
+
+@dataclass
+class FakeKeys:
+    chords: list[str] = field(default_factory=list)
+    typed: list[str] = field(default_factory=list)
+    chunks: list[int] = field(default_factory=list)
+    error: Exception | None = None
+    on_char: Callable[[int], None] | None = None
+
+    def press_chord(self, chord: str) -> None:
+        if self.error is not None:
+            raise self.error
+        self.chords.append(chord)
+
+    def type_text(
+        self, text: str, focus_check: FocusCheck, *, before_chunk: BeforeChunk | None = None
+    ) -> None:
+        for start in range(0, len(text), 20):
+            chunk = text[start : start + 20]
+            assert before_chunk is not None
+            before_chunk(len(chunk))
+            for offset, char in enumerate(chunk):
+                if self.on_char is not None:
+                    self.on_char(start + offset)
+                if not focus_check():
+                    raise GlasshandError(ErrorCode.FOCUS_CHANGED, "the focused window changed")
+                self.typed.append(char)
+
+
+@dataclass
+class FakeMouse:
+    calls: list[tuple[Any, ...]] = field(default_factory=list)
+    error: Exception | None = None
+
+    def click(self, x: int, y: int, button: int = 1, count: int = 1) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append(("click", x, y, button, count))
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        self.calls.append(("scroll", x, y, direction, amount))
+
+    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None:
+        self.calls.append(("drag", start, end))
+
+
+META = ScreenshotMeta("s1", "m1", 0, 0, 2560, 1440, 1280, 720)
+
+
+@dataclass
+class FakeShots:
+    taken: list[dict[str, Any]] = field(default_factory=list)
+    known: dict[str, float] = field(default_factory=lambda: {"s1": 2.0})
+    error: GlasshandError | None = None
+
+    def capture(  # noqa: PLR0913 - mirrors Screenshots.capture
+        self,
+        *,
+        monitor: str | None = None,
+        window: str | None = None,
+        region: Sequence[int] | None = None,
+        in_screenshot: str | None = None,
+        max_side: int = 1024,
+        gray: bool = False,
+    ) -> Screenshot:
+        if self.error is not None:
+            raise self.error
+        self.taken.append(
+            {
+                "monitor": monitor,
+                "window": window,
+                "region": region,
+                "in": in_screenshot,
+                "max_side": max_side,
+                "gray": gray,
+            }
+        )
+        return Screenshot(META, b"\x89PNG-fake")
+
+    def to_root(self, screenshot_id: str | None, x: float, y: float) -> tuple[int, int]:
+        key = screenshot_id or "s1"
+        if key not in self.known:
+            raise GlasshandError(ErrorCode.STALE_ID, f"screenshot {key} is gone")
+        scale = self.known[key]
+        return round(x * scale), round(y * scale)
+
+
+@dataclass
+class FakeGuardian:
+    stopped: bool = False
+    active: bool = False
+    broken: bool = False
+    calls: int = 0
+
+    def state(self) -> GuardianState:
+        self.calls += 1
+        if self.broken:
+            raise JournalError("guardian closed the journal connection")
+        return GuardianState(self.stopped, self.active)
+
+
+@dataclass
+class FakeLauncher:
+    desktop: FakeDesktop
+    started: list[str] = field(default_factory=list)
+    appear: WindowSnapshot | None = None
+    after_polls: int = 0
+
+    def start(self, app: AppConfig) -> None:
+        self.started.append(app.name)
+        if self.appear is not None:
+            polls = {"n": 0}
+            new = self.appear
+
+            def maybe_map() -> None:
+                polls["n"] += 1
+                if polls["n"] > self.after_polls + 1 and new not in self.desktop.stacked:
+                    self.desktop.stacked.append(new)
+
+            self.desktop.on_windows = maybe_map
+
+
+class Thumbs:
+    """Successive thumbnails: the first black, later ones with a white patch."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.error: Exception | None = None
+
+    def __call__(self, monitor: str) -> Thumbnail | None:
+        self.calls.append(monitor)
+        if self.error is not None:
+            raise self.error
+        image = Image.new("L", (64, 36), 0)
+        if len(self.calls) > 1:
+            image.paste(255, (10, 5, 20, 10))
+        return Thumbnail(image, (0, 0), 40.0)
+
+
+class World:
+    def __init__(self, tmp_path: Path, config: Config | None = None) -> None:
+        self.clock = FakeClock()
+        self.desktop = FakeDesktop()
+        self.keys = FakeKeys()
+        self.mouse = FakeMouse()
+        self.shots = FakeShots()
+        self.guardian = FakeGuardian()
+        self.launcher = FakeLauncher(self.desktop)
+        self.thumbs = Thumbs()
+        self.stop_file = tmp_path / "run" / "STOP"
+        self.audit_path = tmp_path / "state" / "audit.jsonl"
+        self.locked = False
+        self.lock_checks = 0
+        self.config = config or Config(
+            apps=(GEDIT, FIREFOX),
+            policy=Policy(extra_forbidden_chords=("ctrl+q",)),
+        )
+        self.limiter = RateLimiter(rate_limits(self.config.limits), clock=self.clock)
+        self.notices: tuple[str, ...] = ()
+
+    async def screen_locked(self) -> bool:
+        self.lock_checks += 1
+        return self.locked
+
+    def app(self) -> App:
+        return App(
+            Services(
+                config=self.config,
+                desktop=self.desktop,
+                keyboard=self.keys,
+                pointer=self.mouse,
+                screenshots=self.shots,
+                thumbnail=self.thumbs,
+                guardian=self.guardian,
+                launcher=self.launcher,
+                audit=AuditLog(self.audit_path),
+                limiter=self.limiter,
+                stop_file=self.stop_file,
+                screen_locked=self.screen_locked,
+                clock=self.clock,
+                sleep=self.clock.sleep,
+                notices=self.notices,
+            )
+        )
+
+    def audit(self) -> list[dict[str, Any]]:
+        if not self.audit_path.exists():
+            return []
+        return [json.loads(line) for line in self.audit_path.read_text().splitlines()]
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    return World(tmp_path)
+
+
+def call(app: App, name: str, args: dict[str, Any] | None = None) -> types.CallToolResult:
+    return asyncio.run(app.call(name, args))
+
+
+def text_of(result: types.CallToolResult) -> str:
+    first = result.content[0]
+    assert isinstance(first, types.TextContent)
+    return first.text
+
+
+def act(world: World, steps: list[Any], **extra: Any) -> types.CallToolResult:
+    return call(world.app(), "act", {"steps": steps, **extra})
+
+
+# --------------------------------------------------------------------------------------------
+# Schemas and dispatch
+# --------------------------------------------------------------------------------------------
+
+
+def test_schema_budget() -> None:
+    blob = json.dumps(list(TOOLS), separators=(",", ":"), ensure_ascii=False)
+    tokens = math.ceil(len(blob) / CHARS_PER_TOKEN)
+    assert tokens <= SCHEMA_TOKEN_BUDGET, f"tool schemas take ~{tokens} tokens"
+
+
+def test_tools_are_the_phase_two_five() -> None:
+    tools = App.tools()
+    assert [t.name for t in tools] == ["status", "windows", "screenshot", "act", "launch"]
+    for tool in tools:
+        assert tool.description is not None
+        assert tool.description.count(". ") <= 2  # one or two sentences
+        assert tool.input_schema["additionalProperties"] is False
+
+
+def test_unknown_tool(world: World) -> None:
+    result = call(world.app(), "view")
+    assert result.is_error
+    assert text_of(result) == "error INVALID_ARGS: unknown tool 'view'"
+
+
+def test_internal_errors_never_leak(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = world.app()
+
+    def boom() -> MonitorLayout:
+        raise RuntimeError("secret detail /home/user")
+
+    monkeypatch.setattr(world.desktop, "layout", boom)
+    result = call(app, "status")
+    assert result.is_error
+    assert text_of(result) == "error INTERNAL: internal error; details are in the local log"
+    assert world.audit()[-1]["result"] == "INTERNAL"
+
+
+def test_audit_failure_of_a_tool_call_is_internal(world: World) -> None:
+    world.audit_path.parent.mkdir(parents=True)
+    world.audit_path.symlink_to(world.audit_path.parent / "elsewhere")
+    result = call(world.app(), "status")
+    assert result.is_error
+    assert "INTERNAL" in text_of(result)
+
+
+def test_rate_limits_follow_the_config() -> None:
+    limits = rate_limits(Limits(act_per_s=5.0, act_burst=4, type_chars_per_s=10.0))
+    assert (limits.act_rate, limits.act_burst, limits.type_rate) == (5.0, 4, 10.0)
+    assert limits.launch_rate == 0.2
+
+
+def test_app_for_window() -> None:
+    config = Config(apps=(GEDIT, FIREFOX))
+    assert app_for_window(config, BROWSER) == FIREFOX
+    assert is_allowed_window(config, EDITOR)
+    assert not is_allowed_window(config, TERMINAL)
+    spoofed = replace(TERMINAL, info=replace(TERMINAL.info, wm_class="gedit"))
+    assert not is_allowed_window(config, spoofed)
+
+
+# --------------------------------------------------------------------------------------------
+# status and windows
+# --------------------------------------------------------------------------------------------
+
+
+def test_status_line(world: World) -> None:
+    world.notices = ("stop hotkey 'ctrl+alt+shift+End' not grabbed: another client holds it",)
+    text = text_of(call(world.app(), "status"))
+    assert text == (
+        f"glasshand {__version__} · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · "
+        'focus w1 "gedit" on m1 (allowed) · stopped: no · user active: no · '
+        "warning: stop hotkey 'ctrl+alt+shift+End' not grabbed: another client holds it"
+    )
+    assert world.audit()[-1]["tool"] == "status"
+    assert world.lock_checks == 0  # status works on a locked screen too
+
+
+def test_status_focus_variants_and_flags(world: World) -> None:
+    world.desktop.focus = "w3"
+    world.guardian.active = True
+    text = text_of(call(world.app(), "status"))
+    assert "focus w3 on m1 (not allowed)" in text
+    assert "xterm" not in text
+    assert "user active: yes" in text
+    world.desktop.focus = None
+    world.guardian.stopped = True
+    text = text_of(call(world.app(), "status"))
+    assert "focus none" in text
+    assert "stopped: yes" in text
+
+
+def test_status_with_stop_file_or_dead_guardian(world: World) -> None:
+    world.guardian.broken = True
+    assert "stopped: unknown (guardian unreachable)" in text_of(call(world.app(), "status"))
+    world.stop_file.parent.mkdir()
+    world.stop_file.touch()
+    assert "stopped: yes" in text_of(call(world.app(), "status"))
+
+
+def test_status_after_a_latched_stop(world: World) -> None:
+    app = world.app()
+    world.guardian.stopped = True
+    assert "STOPPED" in text_of(call(app, "act", {"steps": [{"wait": 1}]}))
+    world.guardian.stopped = False  # the guardian never does this; the latch holds anyway
+    assert "stopped: yes" in text_of(call(app, "status"))
+
+
+def test_status_rejects_arguments(world: World) -> None:
+    assert text_of(call(world.app(), "status", {"x": 1})).startswith("error INVALID_ARGS")
+
+
+def test_windows_lists_allowed_only_by_default(world: World) -> None:
+    world.desktop.titles["w2"] = 'Evil"\nw9 fake line'
+    text = text_of(call(world.app(), "windows"))
+    assert text.splitlines() == [
+        'w1* gedit "notes.txt - gedit" m1 100,100 800x600',
+        'w2 firefox "Evil\' w9 fake line" m1 1000,100 800x600',
+    ]
+
+
+def test_windows_all_hides_titles_of_non_allowed(world: World) -> None:
+    world.desktop.focus = "w3"
+    text = text_of(call(world.app(), "windows", {"all": True}))
+    assert "w3* [not allowed]" in text.splitlines()
+    assert "secret shell" not in text
+    assert "xterm" not in text
+
+
+def test_windows_empty_and_bad_args(world: World) -> None:
+    world.desktop.stacked = [TERMINAL]
+    assert text_of(call(world.app(), "windows")) == "no allowed windows"
+    world.desktop.stacked = []
+    assert text_of(call(world.app(), "windows", {"all": True})) == "no windows"
+    assert "INVALID_ARGS" in text_of(call(world.app(), "windows", {"all": "yes"}))
+
+
+def test_window_without_class_or_title(world: World) -> None:
+    nameless = replace(EDITOR, info=replace(EDITOR.info, wm_class=""))
+    world.desktop.stacked = [nameless]
+    world.desktop.titles = {}
+    assert text_of(call(world.app(), "windows")).startswith('w1* gedit ""')
+
+
+# --------------------------------------------------------------------------------------------
+# screenshot
+# --------------------------------------------------------------------------------------------
+
+
+def test_screenshot_returns_image_and_line(world: World) -> None:
+    result = call(world.app(), "screenshot", {"monitor": "m2", "max_side": 512, "gray": True})
+    assert not result.is_error
+    image, line = result.content
+    assert isinstance(image, types.ImageContent)
+    assert image.mime_type == "image/png"
+    assert isinstance(line, types.TextContent)
+    assert line.text == "s1 m1 1280x720 scale=0.5 from 0,0 2560x1440"
+    assert world.shots.taken == [
+        {"monitor": "m2", "window": None, "region": None, "in": None, "max_side": 512, "gray": True}
+    ]
+
+
+def test_screenshot_region_in_screenshot_space(world: World) -> None:
+    call(world.app(), "screenshot", {"region": [1, 2, 3, 4], "in": "s1"})
+    assert world.shots.taken[0]["region"] == [1, 2, 3, 4]
+    assert world.shots.taken[0]["in"] == "s1"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"region": [1, 2, 3]},
+        {"region": [1, 2, 3, True]},
+        {"region": "0,0,1,1"},
+        {"gray": 1},
+        {"max_side": 100},
+        {"max_side": True},
+        {"monitor": ""},
+        {"window": 3},
+        {"extra": 1},
+    ],
+)
+def test_screenshot_rejects_bad_args(world: World, args: dict[str, Any]) -> None:
+    assert text_of(call(world.app(), "screenshot", args)).startswith("error INVALID_ARGS")
+    assert world.shots.taken == []
+
+
+def test_screenshot_refused_when_stopped_or_locked(world: World) -> None:
+    world.locked = True
+    assert text_of(call(world.app(), "screenshot")).startswith("error SCREEN_LOCKED")
+    world.guardian.stopped = True
+    assert text_of(call(world.app(), "screenshot")).startswith("error STOPPED")
+    assert world.shots.taken == []
+
+
+def test_screenshot_ignores_user_activity_but_is_rate_limited(world: World) -> None:
+    world.guardian.active = True
+    app = world.app()
+    assert not call(app, "screenshot").is_error
+    assert not call(app, "screenshot").is_error
+    third = text_of(call(app, "screenshot"))
+    assert third.startswith("error RATE_LIMITED")
+    assert world.audit()[-1] == {
+        **world.audit()[-1],
+        "tool": "screenshot",
+        "result": "RATE_LIMITED",
+    }
+
+
+# --------------------------------------------------------------------------------------------
+# act: validation
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("click", "a step must be an object"),
+        ({}, "exactly one of"),
+        ({"click": [1, 2], "key": "a"}, "exactly one of"),
+        ({"click": "e12"}, "element ids need the view tool"),
+        ({"click": [1]}, "[x, y]"),
+        ({"click": [1, True]}, "[x, y]"),
+        ({"click": [1, 2], "button": "back"}, "button"),
+        ({"click": [1, 2], "count": 4}, "count"),
+        ({"click": [1, 2], "in": ""}, "in must be"),
+        ({"click": [1, 2], "at": [1, 2]}, "unknown key"),
+        ({"type": ""}, "type takes"),
+        ({"type": "x" * 2001}, "type takes"),
+        ({"type": "x", "into": "e7"}, "phase 3"),
+        ({"key": 5}, "key takes"),
+        ({"scroll": "sideways", "at": [1, 1]}, "scroll takes"),
+        ({"scroll": "down"}, "needs 'at'"),
+        ({"scroll": "down", "at": [1, 1], "amount": 0}, "amount"),
+        ({"drag": [[1, 1]]}, "drag takes"),
+        ({"drag": [[1, 1], "e4"]}, "element ids"),
+        ({"focus": "e2"}, "window id"),
+        ({"wait": {"until": "e14"}}, "phase 3"),
+        ({"wait": 10_001}, "wait must be"),
+        ({"wait": 1.5}, "wait must be"),
+    ],
+)
+def test_parse_step_rejects(raw: object, message: str) -> None:
+    with pytest.raises(GlasshandError) as exc:
+        parse_step(raw)
+    assert exc.value.code is ErrorCode.INVALID_ARGS
+    assert message in exc.value.message
+
+
+def test_parse_step_defaults() -> None:
+    assert parse_step({"click": [1, 2]}) == appmod.ClickStep((1, 2), None, 1, 1)
+    assert parse_step({"click": [1, 2], "button": "right", "count": 2, "in": "s3"}) == (
+        appmod.ClickStep((1, 2), "s3", 3, 2)
+    )
+    assert parse_step({"scroll": "up", "at": [3, 4]}) == appmod.ScrollStep((3, 4), None, "up", 3)
+    assert parse_step({"drag": [[1, 2], [3, 4]]}) == appmod.DragStep((1, 2), (3, 4), None)
+    assert parse_step({"wait": 0}) == appmod.WaitStep(0)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({"steps": "click"}, "steps must be a list"),
+        ({"steps": []}, "1 to 50 steps"),
+        ({"steps": [{"wait": 1}] * 51}, "1 to 50 steps"),
+        ({"steps": [{"wait": 1}], "return": "view"}, "phase 3"),
+        ({"steps": [{"wait": 1}], "return": "all"}, "return must be"),
+        ({"steps": [{"wait": 1}], "settle_ms": 5001}, "settle_ms"),
+        ({"steps": [{"wait": 1}], "extra": True}, "unknown key"),
+    ],
+)
+def test_act_rejects_bad_batches(world: World, args: dict[str, Any], message: str) -> None:
+    result = call(world.app(), "act", args)
+    assert result.is_error
+    assert text_of(result).startswith("error INVALID_ARGS")
+    assert message in text_of(result)
+    assert world.audit()[-1]["tool"] == "act"
+    assert world.audit()[-1]["result"] == "INVALID_ARGS"
+
+
+def test_act_reports_the_first_invalid_step_before_doing_anything(world: World) -> None:
+    result = act(world, [{"key": "a"}, {"click": "e3"}])
+    assert result.is_error
+    assert text_of(result).startswith("error STEP 2/2 INVALID_ARGS: click: element ids")
+    assert text_of(result).endswith(" · done: 0")
+    assert world.keys.chords == []
+
+
+# --------------------------------------------------------------------------------------------
+# act: gate order
+# --------------------------------------------------------------------------------------------
+
+
+def test_gate_order(world: World) -> None:
+    """stopped > user active > screen locked > policy > rate limiter > input."""
+    world.guardian.stopped = True
+    world.guardian.active = True
+    world.locked = True
+    world.desktop.focus = "w3"  # not allowed
+    for _ in range(25):  # empty the act bucket
+        world.limiter._buckets[LimitKind.ACT].tokens = 0
+    steps = [{"key": "a"}]
+    assert "STEP 1/1 STOPPED" in text_of(act(world, steps))
+    world.guardian.stopped = False
+    world2 = World(world.stop_file.parent.parent)
+    world2.guardian.active, world2.locked, world2.desktop.focus = True, True, "w3"
+    world2.limiter._buckets[LimitKind.ACT].tokens = 0
+    assert "STEP 1/1 USER_ACTIVE" in text_of(act(world2, steps))
+    world2.guardian.active = False
+    assert "STEP 1/1 SCREEN_LOCKED" in text_of(act(world2, steps))
+    world2.locked = False
+    assert "STEP 1/1 APP_NOT_ALLOWED" in text_of(act(world2, steps))
+    world2.desktop.focus = "w1"
+    assert "STEP 1/1 RATE_LIMITED" in text_of(act(world2, steps))
+    assert world2.keys.chords == []
+    world2.clock.now += 10.0
+    assert text_of(act(world2, steps)).startswith("ok 1/1")
+    assert world2.keys.chords == ["a"]
+
+
+def test_stop_file_is_checked_before_every_step(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.stop_file.parent.mkdir()
+    original = world.desktop.activate
+
+    def activate_then_stop(window_id: str) -> None:
+        original(window_id)
+        world.stop_file.touch()  # `glasshand stop` while the first step runs
+
+    monkeypatch.setattr(world.desktop, "activate", activate_then_stop)
+    app = world.app()
+    result = call(app, "act", {"steps": [{"focus": "w1"}, {"key": "a"}], "return": "none"})
+    assert text_of(result).startswith("error STEP 2/2 STOPPED")
+    assert text_of(result).endswith(" · done: 1")
+    assert world.keys.chords == []
+    world.stop_file.unlink()
+    result = call(app, "act", {"steps": [{"key": "a"}]})
+    assert text_of(result).startswith("error STEP 1/1 STOPPED"), "a stop stays latched"
+
+
+def test_unreachable_guardian_counts_as_stopped(world: World) -> None:
+    world.guardian.broken = True
+    app = world.app()
+    assert "STOPPED" in text_of(call(app, "act", {"steps": [{"wait": 1}]}))
+    world.guardian.broken = False
+    assert "STOPPED" in text_of(call(app, "act", {"steps": [{"wait": 1}]}))
+
+
+# --------------------------------------------------------------------------------------------
+# act: pointer steps
+# --------------------------------------------------------------------------------------------
+
+
+def test_click_maps_screenshot_space_and_checks_the_window(world: World) -> None:
+    result = act(world, [{"click": [100, 100], "in": "s1", "button": "right", "count": 2}])
+    assert text_of(result).startswith("ok 1/1")
+    assert world.mouse.calls == [("click", 200, 200, 3, 2)]
+    record = world.audit()[-2]
+    assert record["step"] == "click"
+    assert record["at"] == [[200, 200]]
+    assert record["target"] == {"w": "w1", "class": "gedit"}
+
+
+def test_click_without_screenshot_is_stale(world: World) -> None:
+    world.shots.known = {}
+    assert "STEP 1/1 STALE_ID" in text_of(act(world, [{"click": [1, 1]}]))
+
+
+def test_click_in_dead_zone_is_off_screen(world: World) -> None:
+    world.shots.known = {"s1": 1.0}
+    assert "STEP 1/1 OFF_SCREEN" in text_of(act(world, [{"click": [100, 2000]}]))
+    assert world.mouse.calls == []
+
+
+def test_click_on_bare_desktop_is_refused(world: World) -> None:
+    world.shots.known = {"s1": 1.0}
+    assert "STEP 1/1 APP_NOT_ALLOWED: no app window at 50,50" in text_of(
+        act(world, [{"click": [50, 50]}])
+    )
+
+
+def test_topmost_window_decides(world: World) -> None:
+    world.shots.known = {"s1": 1.0}
+    # The terminal (not allowed) is stacked above firefox where they overlap.
+    assert "APP_NOT_ALLOWED: w3 is not allowed" in text_of(act(world, [{"click": [1600, 350]}]))
+    world.desktop.stacked = [EDITOR, TERMINAL, BROWSER]
+    assert text_of(act(world, [{"click": [1600, 350]}])).startswith("ok 1/1")
+    record = [r for r in world.audit() if r.get("step") == "click"]
+    assert record[0]["level"] == "security"
+    assert record[0]["result"] == "APP_NOT_ALLOWED"
+
+
+def test_scroll_and_drag_check_every_point(world: World) -> None:
+    world.shots.known = {"s1": 1.0}
+    assert text_of(act(world, [{"scroll": "down", "at": [200, 200], "amount": 5}])).startswith("ok")
+    assert world.mouse.calls[-1] == ("scroll", 200, 200, "down", 5)
+    result = act(world, [{"drag": [[200, 200], [1600, 350]]}])
+    assert "APP_NOT_ALLOWED: w3" in text_of(result)
+    assert text_of(act(world, [{"drag": [[200, 200], [300, 300]]}])).startswith("ok")
+    assert world.mouse.calls[-1:] == [("drag", (200, 200), (300, 300))]
+
+
+def test_clicks_take_click_tokens(world: World) -> None:
+    world.shots.known = {"s1": 1.0}
+    app = world.app()
+    for _ in range(6):
+        call(app, "act", {"steps": [{"click": [200, 200], "count": 3}], "return": "none"})
+    result = call(app, "act", {"steps": [{"click": [200, 200], "count": 3}], "return": "none"})
+    assert "RATE_LIMITED" in text_of(result)
+
+
+# --------------------------------------------------------------------------------------------
+# act: keyboard steps
+# --------------------------------------------------------------------------------------------
+
+
+def test_type_into_allowed_window(world: World) -> None:
+    result = act(world, [{"type": "Hello 42!"}], **{"return": "none"})
+    assert text_of(result) == "ok 1/1"
+    assert "".join(world.keys.typed) == "Hello 42!"
+    typed = [r for r in world.audit() if r.get("step") == "type"]
+    assert typed == [
+        {
+            **typed[0],
+            "typed": {"len": 9, "classes": "digit,lower,punct,space,upper"},
+            "target": {"w": "w1", "class": "gedit"},
+            "result": "OK",
+        }
+    ]
+    assert "Hello" not in world.audit_path.read_text()
+
+
+@pytest.mark.parametrize(
+    ("focus", "code"),
+    [
+        (None, "APP_NOT_ALLOWED: no window has the focus"),
+        ("w3", "APP_NOT_ALLOWED: w3 is not allowed"),
+        ("w2", "A11Y_UNAVAILABLE"),
+        ("w4", "PASSWORD_FIELD: w4 is a sensitive window"),
+    ],
+)
+def test_type_refusals(world: World, focus: str | None, code: str) -> None:
+    world.desktop.stacked.append(VAULT)
+    world.desktop.focus = focus
+    result = act(world, [{"type": "secret"}])
+    assert f"STEP 1/1 {code}" in text_of(result)
+    assert world.keys.typed == []
+    assert "secret" not in world.audit_path.read_text()
+    assert "Unlock" not in world.audit_path.read_text()
+    assert world.audit()[-2]["level"] == "security"
+
+
+def test_typing_aborts_when_focus_moves(world: World) -> None:
+    def steal(index: int) -> None:
+        if index == 3:
+            world.desktop.xid_override = 999
+
+    world.keys.on_char = steal
+    result = act(world, [{"type": "abcdef"}, {"key": "Return"}])
+    assert text_of(result).startswith("error STEP 1/2 FOCUS_CHANGED")
+    assert " · done: 0" in text_of(result)
+    assert world.keys.typed == list("abc")
+    assert world.keys.chords == []
+
+
+@pytest.mark.parametrize(("flag", "code"), [("stopped", "STOPPED"), ("active", "USER_ACTIVE")])
+def test_typing_aborts_on_stop_or_user_activity(world: World, flag: str, code: str) -> None:
+    def interrupt(index: int) -> None:
+        if index == 5:
+            setattr(world.guardian, flag, True)
+
+    world.keys.on_char = interrupt
+    result = act(world, [{"type": "x" * 40}])
+    assert text_of(result).startswith(f"error STEP 1/1 {code}")
+    assert len(world.keys.typed) == 5
+
+
+def test_typing_is_paced_by_the_rate_limiter(world: World) -> None:
+    result = act(world, [{"type": "y" * 100}], **{"return": "none"})
+    assert text_of(result) == "ok 1/1"
+    assert len(world.keys.typed) == 100
+    assert world.clock.slept, "the pacer waited for tokens"
+    assert all(s <= appmod.MAX_PACING_WAIT_S for s in world.clock.slept)
+
+
+def test_pacing_respects_the_act_budget(tmp_path: Path) -> None:
+    world = World(tmp_path, Config(apps=(GEDIT,), limits=Limits(act_timeout_s=1.0)))
+    result = act(world, [{"type": "z" * 200}])
+    assert text_of(result).startswith("error STEP 1/1 TIMEOUT")
+
+
+def test_pacer_gives_up_on_a_long_brake(world: World) -> None:
+    app = world.app()
+    world.limiter._paused_until = world.clock.now + 9
+    world.limiter._buckets[LimitKind.ACT].tokens = 20
+    result = call(app, "act", {"steps": [{"type": "a"}]})
+    assert "RATE_LIMITED" in text_of(result)
+
+
+def test_pacer_refused_without_retry_after(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(kind: LimitKind, n: int = 1) -> None:
+        if kind is LimitKind.TYPE:
+            raise GlasshandError(ErrorCode.RATE_LIMITED, "too big")
+
+    monkeypatch.setattr(world.limiter, "acquire", refuse)
+    assert "STEP 1/1 RATE_LIMITED: too big" in text_of(act(world, [{"type": "a"}]))
+
+
+def test_key_chords(world: World) -> None:
+    result = act(world, [{"key": "ctrl+s"}, {"key": "Return"}], **{"return": "none"})
+    assert text_of(result) == "ok 2/2"
+    assert world.keys.chords == ["ctrl+s", "Return"]
+    keys = [r["keys"] for r in world.audit() if r.get("step") == "key"]
+    assert keys == [["ctrl+s"], ["Return"]]
+
+
+@pytest.mark.parametrize(
+    ("chord", "code"),
+    [
+        ("ctrl+alt+Delete", "FORBIDDEN_KEY"),
+        ("super", "FORBIDDEN_KEY"),
+        ("ctrl+alt+shift+End", "FORBIDDEN_KEY"),
+        ("ctrl+q", "FORBIDDEN_KEY"),
+        ("ctrl++", "INVALID_ARGS"),
+    ],
+)
+def test_forbidden_and_bad_chords(world: World, chord: str, code: str) -> None:
+    assert f"STEP 1/1 {code}" in text_of(act(world, [{"key": chord}]))
+    assert world.keys.chords == []
+
+
+def test_configured_stop_hotkeys_are_forbidden(tmp_path: Path) -> None:
+    world = World(tmp_path, Config(apps=(GEDIT,), hotkeys=Hotkeys(stop=("ctrl+alt+F13",))))
+    assert "FORBIDDEN_KEY" in text_of(act(world, [{"key": "ctrl+alt+F13"}]))
+
+
+def test_navigation_keys_reach_sensitive_and_unclassified_windows(world: World) -> None:
+    world.desktop.stacked.append(VAULT)
+    world.desktop.focus = "w4"
+    assert text_of(act(world, [{"key": "Tab"}, {"key": "Escape"}])).startswith("ok 2/2")
+    assert "PASSWORD_FIELD" in text_of(act(world, [{"key": "ctrl+v"}]))
+    world.desktop.focus = "w2"
+    assert text_of(act(world, [{"key": "shift+Tab"}])).startswith("ok 1/1")
+    assert "A11Y_UNAVAILABLE" in text_of(act(world, [{"key": "a"}]))
+
+
+# --------------------------------------------------------------------------------------------
+# act: focus, wait, batch format, return modes
+# --------------------------------------------------------------------------------------------
+
+
+def test_focus_step(world: World) -> None:
+    assert "STEP 1/1 STALE_ID" in text_of(act(world, [{"focus": "w9"}]))
+    assert "STEP 1/1 APP_NOT_ALLOWED" in text_of(act(world, [{"focus": "w3"}]))
+    result = act(world, [{"focus": "w2"}])
+    assert world.desktop.activated == ["w2"]
+    assert text_of(result).startswith('ok 1/1 · focus w2 firefox "Docs — Firefox"')
+
+
+def test_wait_step_and_budget(world: World) -> None:
+    assert text_of(act(world, [{"wait": 500}], **{"return": "none"})) == "ok 1/1"
+    assert world.clock.slept == [0.5]
+    world.clock.slept.clear()
+    steps = [{"wait": 10_000}] * 4
+    result = act(world, steps, **{"return": "none"})
+    # 3 x 10 s fill the 30 s budget exactly; the fourth wait would exceed it.
+    assert text_of(result) == "error STEP 4/4 TIMEOUT: act exceeded its time budget · done: 3"
+
+
+def test_batch_timeout_before_a_step(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = world.desktop.activate
+
+    def slow(window_id: str) -> None:
+        original(window_id)
+        world.clock.now += 31
+
+    monkeypatch.setattr(world.desktop, "activate", slow)
+    result = act(world, [{"focus": "w2"}, {"key": "a"}], **{"return": "none"})
+    assert text_of(result).startswith("error STEP 2/2 TIMEOUT")
+
+
+def test_batch_stops_at_first_error_with_changes(world: World) -> None:
+    result = act(world, [{"focus": "w2"}, {"key": "ctrl+alt+BackSpace"}, {"key": "a"}])
+    assert result.is_error
+    assert text_of(result) == (
+        "error STEP 2/3 FORBIDDEN_KEY: ctrl+alt+BackSpace is forbidden · done: 1 · "
+        'focus w2 firefox "Docs — Firefox" · region 400,200 400x200'
+    )
+    assert world.keys.chords == []
+    assert world.clock.slept == [0.3]  # default settle
+    steps = [r for r in world.audit() if r.get("step")]
+    assert [(r["step"], r["result"]) for r in steps] == [
+        ("focus", "OK"),
+        ("key", "FORBIDDEN_KEY"),
+    ]
+    assert world.audit()[-1] == {**world.audit()[-1], "tool": "act", "result": "FORBIDDEN_KEY"}
+
+
+def test_changes_on_success(world: World) -> None:
+    world.launcher.appear = None
+    result = act(world, [{"key": "ctrl+n"}], settle_ms=0)
+    assert text_of(result) == "ok 1/1 · region 400,200 400x200"
+    assert world.thumbs.calls == ["m1", "m1"]
+
+
+def test_changes_title_and_new_windows(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    def press(chord: str) -> None:
+        world.desktop.titles["w1"] = "*notes.txt - gedit"
+        world.desktop.stacked.append(
+            window("w7", 17, "xterm", "/usr/bin/xterm", Geometry(0, 0, 9, 9))
+        )
+
+    monkeypatch.setattr(world.keys, "press_chord", press)
+    world.thumbs.error = RuntimeError("no image")
+    result = act(world, [{"key": "a"}])
+    assert text_of(result) == 'ok 1/1 · title "*notes.txt - gedit" · opened w7'
+
+
+def test_changes_monitor_falls_back_to_primary(world: World) -> None:
+    world.desktop.stacked = [replace(EDITOR, monitor="OFF_SCREEN")]
+    act(world, [{"key": "a"}])
+    assert world.thumbs.calls[0] == "m1"
+
+
+def test_changes_without_any_monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = World(tmp_path)
+    empty = MonitorLayout((), 100, 100)
+    monkeypatch.setattr(world.desktop, "layout", lambda: empty)
+    world.desktop.focus = None
+    world.desktop.stacked = []
+    act(world, [{"wait": 1}])
+    assert world.thumbs.calls[0] == "m1"
+
+
+def test_return_none_and_screenshot(world: World) -> None:
+    result = act(world, [{"key": "a"}], **{"return": "none"})
+    assert text_of(result) == "ok 1/1"
+    assert world.clock.slept == []
+    assert world.thumbs.calls == []
+    result = act(world, [{"key": "b"}], **{"return": "screenshot"})
+    text = text_of(result)
+    assert text == "ok 1/1 · s1 m1 1280x720 scale=0.5 from 0,0 2560x1440"
+    assert isinstance(result.content[1], types.ImageContent)
+    world.shots.error = GlasshandError(ErrorCode.SCREEN_LOCKED, "the screen is locked")
+    text = text_of(act(world, [{"key": "c"}], **{"return": "screenshot"}))
+    assert text == "ok 1/1 · screenshot: error SCREEN_LOCKED: the screen is locked"
+
+
+def test_nothing_done_means_no_changes_and_no_settle(world: World) -> None:
+    world.desktop.focus = "w3"
+    result = act(world, [{"key": "a"}])
+    assert text_of(result) == "error STEP 1/1 APP_NOT_ALLOWED: w3 is not allowed · done: 0"
+    assert world.clock.slept == []
+    assert world.thumbs.calls == []
+
+
+def test_input_failure_is_internal(world: World) -> None:
+    world.keys.error = JournalError("journal socket failed")
+    result = act(world, [{"key": "a"}])
+    assert text_of(result) == (
+        "error STEP 1/1 INTERNAL: internal error; details are in the local log · done: 0"
+    )
+    assert world.audit()[-2]["result"] == "INTERNAL"
+
+
+def test_audit_failure_after_a_step_stops_the_batch(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = world.app()
+    real = AuditLog.record
+
+    def failing(self: AuditLog, tool: str, **kwargs: Any) -> None:
+        if kwargs.get("step") is not None:
+            raise OSError("disk full")
+        real(self, tool, **kwargs)
+
+    monkeypatch.setattr(AuditLog, "record", failing)
+    result = call(app, "act", {"steps": [{"key": "a"}, {"key": "b"}]})
+    assert text_of(result).startswith("error STEP 2/2 INTERNAL")
+    assert world.keys.chords == ["a"]
+
+
+def test_audit_failure_of_the_act_record_is_only_logged(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = AuditLog.record
+
+    def failing(self: AuditLog, tool: str, **kwargs: Any) -> None:
+        if kwargs.get("step") is None:
+            raise OSError("disk full")
+        real(self, tool, **kwargs)
+
+    monkeypatch.setattr(AuditLog, "record", failing)
+    assert text_of(act(world, [{"key": "a"}], **{"return": "none"})) == "ok 1/1"
+    assert "INVALID_ARGS" in text_of(act(world, []))
+
+
+# --------------------------------------------------------------------------------------------
+# launch
+# --------------------------------------------------------------------------------------------
+
+
+def test_launch_returns_the_new_window(world: World) -> None:
+    new = window("w8", 18, "gedit", "/usr/bin/gedit", Geometry(5, 5, 400, 300))
+    world.desktop.titles["w8"] = "Untitled - gedit"
+    world.launcher.appear = new
+    world.launcher.after_polls = 3
+    result = call(world.app(), "launch", {"app": "gedit"})
+    assert text_of(result) == 'w8 gedit "Untitled - gedit" m1 5,5 400x300'
+    assert world.launcher.started == ["gedit"]
+    assert world.clock.slept == [appmod.LAUNCH_POLL_S] * 4
+
+
+def test_launch_ignores_windows_of_other_apps(world: World) -> None:
+    world.launcher.appear = window("w8", 18, "xterm", "/usr/bin/xterm", Geometry(5, 5, 4, 3))
+    result = call(world.app(), "launch", {"app": "gedit"})
+    assert text_of(result) == "error TIMEOUT: no window of gedit appeared within 15 s"
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        ({"app": "nautilus"}, "APP_NOT_ALLOWED"),
+        ({"app": 3}, "INVALID_ARGS"),
+        ({}, "INVALID_ARGS"),
+        ({"app": "gedit", "argv": ["-x"]}, "INVALID_ARGS"),
+    ],
+)
+def test_launch_refusals(world: World, args: dict[str, Any], code: str) -> None:
+    assert text_of(call(world.app(), "launch", args)).startswith(f"error {code}")
+    assert world.launcher.started == []
+
+
+def test_launch_gates_and_rate_limit(world: World) -> None:
+    world.guardian.active = True
+    assert text_of(call(world.app(), "launch", {"app": "gedit"})).startswith("error USER_ACTIVE")
+    world.guardian.active = False
+    world.locked = True
+    assert text_of(call(world.app(), "launch", {"app": "gedit"})).startswith("error SCREEN_LOCKED")
+    world.locked = False
+    world.launcher.appear = window("w8", 18, "gedit", "/usr/bin/gedit", Geometry(5, 5, 4, 3))
+    app = world.app()
+    assert not call(app, "launch", {"app": "gedit"}).is_error
+    assert text_of(call(app, "launch", {"app": "gedit"})).startswith("error RATE_LIMITED")
+    world.guardian.stopped = True
+    assert text_of(call(app, "launch", {"app": "gedit"})).startswith("error STOPPED")
+
+
+# --------------------------------------------------------------------------------------------
+# MCP server
+# --------------------------------------------------------------------------------------------
+
+
+def test_mcp_server_in_memory(world: World) -> None:
+    server = build_server(world.app())
+
+    async def session() -> tuple[types.ListToolsResult, types.CallToolResult]:
+        async with Client(server) as client:
+            return await client.list_tools(), await client.call_tool("status", {})
+
+    listed, status = anyio.run(session)
+    assert [t.name for t in listed.tools] == ["status", "windows", "screenshot", "act", "launch"]
+    assert text_of(status).startswith(f"glasshand {__version__}")
+
+
+def test_serve_stdio_ends_on_eof(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    @contextlib.asynccontextmanager
+    async def closed_stdio() -> AsyncIterator[tuple[Any, Any]]:
+        send_in, receive_in = anyio.create_memory_object_stream[Any](1)
+        send_out, receive_out = anyio.create_memory_object_stream[Any](1)
+        await send_in.aclose()  # the client closed stdin
+        async with receive_in, send_out, receive_out:
+            yield receive_in, send_out
+
+    monkeypatch.setattr(appmod, "stdio_server", closed_stdio)
+    anyio.run(appmod.serve_stdio, world.app())
+
+
+def test_stdio_wire_format_with_the_raw_test_client(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root)]),
+    }
+    server = McpProcess(
+        [sys.executable, str(root / "tests" / "fake_mcp_server.py"), str(tmp_path)],
+        env,
+        tmp_path / "stderr.log",
+        cwd=root,
+    )
+    try:
+        info = server.initialize()
+        assert info["serverInfo"]["name"] == "glasshand"
+        assert [t["name"] for t in server.list_tools()] == [t["name"] for t in TOOLS]
+        status = server.call_tool("status", {})
+        assert McpProcess.text(status).startswith(f"glasshand {__version__}")
+        refused = server.call_tool("act", {"steps": [{"click": "e1"}]})
+        assert refused["isError"] is True
+        assert McpProcess.text(refused).startswith("error STEP 1/1 INVALID_ARGS")
+        server.close_stdin()
+        assert server.wait(20) == 0
+    finally:
+        server.kill()

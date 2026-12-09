@@ -12,11 +12,19 @@ including the newline)::
                          UP key <keycode>
                          DOWN button <n>         button 1..7
                          UP button <n>
+                         STATE                   ask for the guardian state
     guardian -> worker   OK
                          ERR <reason>
+                         STATE <stopped> <active>  reply to STATE, each field 0 or 1
 
 The guardian updates the mirror file *first* and sends ``OK`` only afterwards. Any protocol
 error, EOF or explicit ``release_all()`` releases everything that is held.
+
+``STATE`` is how the guardian's emergency stop and user-activity detection reach the worker. It
+is a request like the others (the guardian never sends anything unsolicited, so a reply can
+never be confused with an ack): the worker asks before every step and before every typed
+character. ``stopped`` is latched by the guardian (hotkey or stop file) and never goes back to 0;
+``active`` is 1 while physical user input was seen in the last 3 s.
 """
 
 import contextlib
@@ -49,6 +57,8 @@ _MIRROR_NAME = "held-keys.json"
 
 # Decimal without leading zeros, so each code has exactly one spelling.
 _LINE_RE = re.compile(r"(DOWN|UP) (key|button) (0|[1-9][0-9]{0,2})")
+_STATE_REQUEST = b"STATE"
+_STATE_REPLY_RE = re.compile(rb"STATE ([01]) ([01])")
 
 
 class JournalError(Exception):
@@ -64,6 +74,18 @@ class Item(NamedTuple):
 
     kind: Kind
     code: int
+
+
+class GuardianState(NamedTuple):
+    """The guardian's view of the session, as answered to ``STATE``."""
+
+    stopped: bool
+    """An emergency stop was seen (latched: never goes back to ``False``)."""
+    user_active: bool
+    """Physical user input was seen in the last 3 s."""
+
+
+IDLE_STATE = GuardianState(stopped=False, user_active=False)
 
 
 def valid_code(kind: Kind, code: int) -> bool:
@@ -222,7 +244,8 @@ class JournalServer:
 
     ``release`` receives the full held set and must release it on X; if it raises, the held
     set and the mirror are kept (so the failure is retried later and survives a crash) and the
-    exception propagates. ``clock`` is a monotonic clock in seconds.
+    exception propagates. ``clock`` is a monotonic clock in seconds. ``state`` answers ``STATE``
+    requests (default: never stopped, never active).
     """
 
     def __init__(
@@ -231,11 +254,13 @@ class JournalServer:
         mirror_path: Path,
         release: Callable[[frozenset[Item]], None],
         clock: Callable[[], float] = time.monotonic,
+        state: Callable[[], GuardianState] = lambda: IDLE_STATE,
     ) -> None:
         self._conn = conn
         self._mirror_path = mirror_path
         self._release = release
         self._clock = clock
+        self._state = state
         self._held: dict[Item, float] = {}
         self._buffer = bytearray()
         self._closed = False
@@ -309,6 +334,10 @@ class JournalServer:
                 return
             line = bytes(self._buffer[:newline])
             del self._buffer[: newline + 1]
+            if line == _STATE_REQUEST:
+                if not self._reply_state():
+                    return
+                continue
             try:
                 is_down, item = _parse_line(line)
             except _ProtocolError as exc:
@@ -332,6 +361,10 @@ class JournalServer:
                 return self._reply(b"ERR mirror\n")
             self._held = new
         return self._reply(b"OK\n")
+
+    def _reply_state(self) -> bool:
+        state = self._state()
+        return self._reply(f"STATE {int(state.stopped)} {int(state.user_active)}\n".encode("ascii"))
 
     def _reply(self, message: bytes) -> bool:
         try:
@@ -397,6 +430,19 @@ class JournalClient:
         """Journal that mouse ``button`` has been released."""
         self._send("UP", "button", button)
 
+    def state(self) -> GuardianState:
+        """Ask the guardian for its state (emergency stop, user activity).
+
+        Raises ``JournalError`` on any failure, like the key messages; the caller must then
+        treat the session as stopped.
+        """
+        reply = self._exchange(b"STATE\n")
+        match = _STATE_REPLY_RE.fullmatch(reply)
+        if match is None:
+            raise JournalError("unexpected reply from the guardian")
+        self._broken = False
+        return GuardianState(stopped=match[1] == b"1", user_active=match[2] == b"1")
+
     @contextlib.contextmanager
     def held(self, kind: Kind, code: int) -> Iterator[None]:
         """Journal DOWN, yield (the caller presses and releases), always journal UP.
@@ -414,22 +460,29 @@ class JournalClient:
             raise JournalError("journal connection is broken")
         if not valid_code(kind, code):
             raise JournalError(f"{kind} code out of range: {code}")
-        self._broken = True  # stays set unless the exchange completes with OK
-        deadline = self._clock() + self._timeout_s
-        try:
-            self._conn.settimeout(self._timeout_s)
-            self._conn.sendall(f"{verb} {kind} {code}\n".encode("ascii"))
-            reply = self._read_line(deadline)
-        except TimeoutError:
-            raise JournalError("timed out waiting for the guardian") from None
-        except OSError as exc:
-            raise JournalError(f"journal socket failed: {exc.__class__.__name__}") from None
+        reply = self._exchange(f"{verb} {kind} {code}\n".encode("ascii"))
         if reply.startswith(b"ERR"):
             self._broken = False  # a well-formed refusal leaves the stream in sync
             raise JournalError(f"guardian refused the event: {reply.decode('ascii', 'replace')}")
         if reply != b"OK":
             raise JournalError("unexpected reply from the guardian")
         self._broken = False
+
+    def _exchange(self, message: bytes) -> bytes:
+        """Send one request and return the reply line. Leaves ``_broken`` set on success."""
+        if self._broken:
+            raise JournalError("journal connection is broken")
+        self._broken = True  # stays set unless the caller sees a well-formed reply
+        deadline = self._clock() + self._timeout_s
+        try:
+            self._conn.settimeout(self._timeout_s)
+            self._conn.sendall(message)
+            reply = self._read_line(deadline)
+        except TimeoutError:
+            raise JournalError("timed out waiting for the guardian") from None
+        except OSError as exc:
+            raise JournalError(f"journal socket failed: {exc.__class__.__name__}") from None
+        return reply
 
     def _read_line(self, deadline: float) -> bytes:
         buffer = bytearray()

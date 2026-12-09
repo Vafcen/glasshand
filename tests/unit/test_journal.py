@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from glasshand.guardian import journal
 from glasshand.guardian.journal import (
+    GuardianState,
     Item,
     JournalClient,
     JournalError,
@@ -738,3 +739,86 @@ def test_arbitrary_bytes_never_leave_held_state(
         assert e.server.closed
     finally:
         e.close()
+
+
+# --- STATE: the guardian's stop and activity flags ------------------------------------------
+
+
+def test_state_request_default_is_idle(env: Env) -> None:
+    env.send(b"STATE\n")
+    assert env.reply() == b"STATE 0 0\n"
+    assert not env.server.closed
+
+
+def test_state_request_reports_the_callback(tmp_path: Path) -> None:
+    worker, guardian = socket.socketpair()
+    worker.settimeout(2.0)
+    current = [GuardianState(stopped=False, user_active=True)]
+    server = JournalServer(
+        guardian, tmp_path / "held-keys.json", lambda _items: None, state=lambda: current[0]
+    )
+    worker.sendall(b"STATE\nDOWN key 50\nSTATE\n")
+    current[0] = GuardianState(stopped=True, user_active=False)
+    assert server.on_readable()
+    received = b""
+    while received.count(b"\n") < 3:
+        received += worker.recv(64)
+    assert received == b"STATE 1 0\nOK\nSTATE 1 0\n"
+    assert server.held == {Item("key", 50)}
+    worker.close()
+    guardian.close()
+
+
+@pytest.mark.parametrize("line", [b"STATE 1\n", b"state\n", b" STATE\n", b"STATE?\n"])
+def test_state_variants_are_protocol_errors(env: Env, line: bytes) -> None:
+    env.send(b"DOWN key 50\n")
+    env.reply()
+    env.send(line)
+    assert env.server.closed
+    assert env.released == [frozenset({Item("key", 50)})]
+
+
+def test_state_reply_to_dead_peer_releases(env: Env) -> None:
+    env.send(b"DOWN key 50\n")
+    env.reply()
+    env.worker.shutdown(socket.SHUT_RD)
+    env.worker.close()
+    env.server.feed(b"STATE\n")
+    assert env.server.closed
+    assert env.released == [frozenset({Item("key", 50)})]
+
+
+def test_client_state_roundtrip(
+    pair: tuple[JournalClient, JournalServer, list[frozenset[Item]]],
+) -> None:
+    client, server, _ = pair
+    assert client.state() == GuardianState(stopped=False, user_active=False)
+    client.down_key(50)  # the stream stays in sync after a STATE exchange
+    assert server.held == {Item("key", 50)}
+    client.up_key(50)
+
+
+@pytest.mark.parametrize(
+    ("reply", "state"), [(b"STATE 1 1\n", (True, True)), (b"STATE 0 1\n", (False, True))]
+)
+def test_client_state_parses_flags(reply: bytes, state: tuple[bool, bool]) -> None:
+    worker, guardian = socket.socketpair()
+    client = JournalClient(worker, ack_timeout_ms=500)
+    guardian.sendall(reply)
+    assert tuple(client.state()) == state
+    assert guardian.recv(64) == b"STATE\n"
+    worker.close()
+    guardian.close()
+
+
+@pytest.mark.parametrize("reply", [b"OK\n", b"STATE 2 0\n", b"ERR malformed\n", b"STATE 1 0 x\n"])
+def test_client_state_rejects_bad_reply_and_breaks(reply: bytes) -> None:
+    worker, guardian = socket.socketpair()
+    client = JournalClient(worker, ack_timeout_ms=500)
+    guardian.sendall(reply)
+    with pytest.raises(JournalError, match="unexpected reply"):
+        client.state()
+    with pytest.raises(JournalError, match="broken"):
+        client.state()
+    worker.close()
+    guardian.close()

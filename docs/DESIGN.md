@@ -220,6 +220,13 @@ On error the batch stops: `error STEP 2/3 PASSWORD_FIELD: e41 is a password fiel
 
 Params: `app` (name from the allowlist). Starts the allowlisted command (fixed argv from config, no shell, no agent-provided arguments) with the per-app accessibility environment (§7) and returns its `w` id when its window maps (timeout 15 s). Cost: ~20 tokens.
 
+### 3.7 Phase-2 differences (as implemented)
+
+- Five tools: `view` is not registered until phase 3; `status` omits `a11y`; `act` accepts `return` `"changes"`, `"none"` or `"screenshot"` (`"view"` is phase 3).
+- Steps take coordinates only (`[x, y]`, optional `in`); an `e` id, `into`, or `wait.until` is `INVALID_ARGS`. `scroll` needs `at`.
+- A pointer step targets the topmost window under the point (`_NET_CLIENT_LIST_STACKING`); `type` and non-navigation `key` steps need `type_without_a11y = true` for the focused app, else `A11Y_UNAVAILABLE`.
+- The worker learns about emergency stop and user activity by asking the guardian over the journal socket (`STATE` → `STATE <stopped> <active>`, see `guardian/journal.py`) before every step and every typed character. A stop latches `STOPPED` until the bridge restarts.
+
 ## 4. Text view format
 
 ```

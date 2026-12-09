@@ -148,6 +148,13 @@ def test_client_list_and_active_window() -> None:
     assert conn.active_window() is None
 
 
+def test_client_list_stacking() -> None:
+    conn, fake = make()
+    assert conn.client_list_stacking() == ()
+    fake.set_prop(1, "_NET_CLIENT_LIST_STACKING", [20, 10])
+    assert conn.client_list_stacking() == (20, 10)
+
+
 def test_window_facts_reads_class_pids_and_root_geometry() -> None:
     conn, fake = make()
     fake.set_prop(10, "_NET_WM_PID", [111])

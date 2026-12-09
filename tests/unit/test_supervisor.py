@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from glasshand.guardian import supervisor as sv
-from glasshand.guardian.journal import Item, read_mirror
+from glasshand.guardian.journal import GuardianState, Item, read_mirror
 from glasshand.guardian.supervisor import (
     EXIT_OK,
     EXIT_RELEASE_FAILED,
@@ -589,3 +589,71 @@ def test_journal_client_from_fd_round_trip() -> None:
     finally:
         mine.close()
         guardian.close()
+
+
+# ---------------------------------------------------------------------------
+# Guardian hooks: tick, state and release_held
+# ---------------------------------------------------------------------------
+
+
+def test_tick_runs_every_iteration_and_state_answers_the_journal(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    ticks: list[int] = []
+    replies: list[bytes] = []
+
+    def plan(worker: FakeWorker) -> None:
+        assert isinstance(worker, _PlannedWorker)
+        worker.exit_at = 6
+        worker.actions[1] = lambda: worker.peer.sendall(b"STATE\n")
+
+        def read_reply() -> None:
+            worker.peer.settimeout(2.0)
+            replies.append(worker.peer.recv(64))
+
+        worker.actions[3] = read_reply
+
+    world.plan = plan
+    cfg = SupervisorConfig(tick_s=0.001, install_signals=False)
+    supervisor = Supervisor(
+        world.spawn,
+        world.release,
+        world.mirror,
+        clock=world.clock,
+        config=cfg,
+        state=lambda: GuardianState(stopped=True, user_active=False),
+        tick=lambda: ticks.append(1),
+    )
+    assert supervisor.run() == EXIT_OK
+    assert replies == [b"STATE 1 0\n"]
+    assert len(ticks) >= 5
+
+
+def test_release_held_from_tick(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    results: list[bool] = []
+    holder: list[Supervisor] = []
+
+    def plan(worker: FakeWorker) -> None:
+        assert isinstance(worker, _PlannedWorker)
+        worker.exit_at = 8
+        worker.actions[1] = lambda: worker.peer.sendall(b"DOWN key 38\n")
+
+    def tick() -> None:
+        if world.workers and world.workers[0].polls == 4:
+            results.append(holder[0].release_held())
+
+    world.plan = plan
+    cfg = SupervisorConfig(tick_s=0.001, install_signals=False)
+    supervisor = Supervisor(
+        world.spawn, world.release, world.mirror, clock=world.clock, config=cfg, tick=tick
+    )
+    holder.append(supervisor)
+    assert supervisor.run() == EXIT_OK
+    assert results == [True]
+    assert world.released[0] == frozenset({KEY38})
+    assert read_mirror(world.mirror).keys == frozenset()
+
+
+def test_release_held_without_worker_is_a_no_op(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    assert world.supervisor().release_held() is True

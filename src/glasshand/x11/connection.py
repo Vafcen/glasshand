@@ -525,6 +525,11 @@ class XConnection:
         with self._budget():
             return self._cardinals(self._root, "_NET_CLIENT_LIST", X.AnyPropertyType)
 
+    def client_list_stacking(self) -> tuple[int, ...]:
+        """``_NET_CLIENT_LIST_STACKING``: managed windows bottom to top (empty if unset)."""
+        with self._budget():
+            return self._cardinals(self._root, "_NET_CLIENT_LIST_STACKING", X.AnyPropertyType)
+
     def active_window(self) -> int | None:
         """``_NET_ACTIVE_WINDOW`` of the root, or ``None`` if unset or 0."""
         with self._budget():

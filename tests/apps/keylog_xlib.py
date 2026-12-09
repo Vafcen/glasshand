@@ -6,18 +6,20 @@ Run with the project's Python (python-xlib only, no GTK)::
 
 It maps one window, gives it the input focus and appends one JSON object per line to ``--out``:
 
-* ``{"event": "ready", "window": <id>}`` once the window is mapped and focused;
+* ``{"event": "ready", "window": <id>, "pid": <pid>}`` once the window is mapped and focused;
 * ``{"event": "press" | "release", "keycode": n, "base_keysym": k, "keysym": k, "text": "c"}``
   for every key event. ``keysym`` is decoded from the keyboard mapping and the modifier state
   (Shift = level 2, ISO_Level3_Shift = level 3, both = level 4); ``text`` is the character it
   produces on a press, and empty for modifiers and keys without a character.
 
-It only listens. It never sends events and never changes the keyboard mapping. The process
-runs until it is terminated.
+The window's ``WM_CLASS`` is ``("glasshand-keylog", "Glasshand-keylog")`` so the MCP end-to-end
+test can allowlist it by class plus the interpreter's executable. It only listens. It never sends
+events and never changes the keyboard mapping. The process runs until it is terminated.
 """
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, TextIO
 
@@ -85,6 +87,7 @@ def main() -> int:
         event_mask=X.KeyPressMask | X.KeyReleaseMask | X.StructureNotifyMask,
     )
     window.set_wm_name("glasshand keylog")
+    window.set_wm_class("glasshand-keylog", "Glasshand-keylog")
     window.map()
     display.sync()
     while display.next_event().type != X.MapNotify:
@@ -94,7 +97,7 @@ def main() -> int:
 
     l3 = level3_mask(display)
     with open(args.out, "a", encoding="utf-8") as out:
-        emit(out, {"event": "ready", "window": int(window.id)})
+        emit(out, {"event": "ready", "window": int(window.id), "pid": os.getpid()})
         while True:
             event = display.next_event()
             if event.type not in (X.KeyPress, X.KeyRelease):

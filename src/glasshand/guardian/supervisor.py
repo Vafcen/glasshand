@@ -18,7 +18,11 @@ DESIGN.md §1.1 and THREAT_MODEL.md §5.1/§5.8. The guardian is the parent proc
 * a key held longer than ``max_hold_ms`` means the worker is frozen: the worker is killed
   (SIGKILL) first so it cannot press anything else, then everything is released;
 * SIGTERM/SIGINT/SIGHUP are forwarded to the worker (SIGKILL after a grace period) and the
-  guardian exits once it is gone.
+  guardian exits once it is gone;
+* the guardian's own watchers (stop hotkey, stop file, user activity) run in the optional
+  ``tick`` callback, once per loop iteration on the loop's thread, and their state reaches the
+  worker through the ``state`` callback answering the journal's ``STATE`` requests.
+  ``release_held()`` releases the journaled keys on demand (emergency stop).
 
 The actual X release is an injected callback. Nothing here touches X11. The worker side helpers
 (``set_parent_death_signal``, ``exit_on_guardian_eof``, ``journal_client_from_fd``) are at the
@@ -41,7 +45,14 @@ from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
-from glasshand.guardian.journal import Connection, Item, JournalClient, JournalServer
+from glasshand.guardian.journal import (
+    IDLE_STATE,
+    Connection,
+    GuardianState,
+    Item,
+    JournalClient,
+    JournalServer,
+)
 
 DEFAULT_MAX_HOLD_MS = 1500.0
 DEFAULT_SHUTDOWN_GRACE_S = 5.0
@@ -215,19 +226,24 @@ class SupervisorConfig:
 class Supervisor:
     """The guardian main loop. ``run()`` returns the guardian's exit code."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the two hooks are keyword-only and optional
         self,
         spawn: Spawn,
         release: Callable[[frozenset[Item]], None],
         mirror_path: Path,
         clock: Callable[[], float] = time.monotonic,
         config: SupervisorConfig = SupervisorConfig(),
+        *,
+        state: Callable[[], GuardianState] = lambda: IDLE_STATE,
+        tick: Callable[[], None] | None = None,
     ) -> None:
         self._spawn = spawn
         self._release = release
         self._mirror_path = mirror_path
         self._config = config
         self._clock = clock
+        self._state = state
+        self._tick = tick
         self._pending_signals: list[int] = []
         self._stopping = False
         self._forwarded: set[int] = set()
@@ -243,6 +259,13 @@ class Supervisor:
     def request_stop(self, signum: int) -> None:
         """Ask the guardian to forward ``signum`` to the worker and exit (signal handlers)."""
         self._pending_signals.append(signum)
+
+    def release_held(self) -> bool:
+        """Release every journaled key and button now. False if the release callback failed.
+
+        Call it from ``tick`` (the loop's thread). The keys stay journaled when it fails.
+        """
+        return self._release_safely()
 
     def run(self) -> int:
         """Run until the worker ends cleanly, a stop is requested or giving up. Exit code."""
@@ -266,6 +289,8 @@ class Supervisor:
         for key, _ in self._selector.select(self._config.tick_s):
             if key.data == "journal" and not self._serve_journal():
                 return self._abort_release_failed()
+        if self._tick is not None:
+            self._tick()
         self._forward_signals()
         worker = self._worker
         status = worker.poll()
@@ -340,7 +365,9 @@ class Supervisor:
             child.close()
         self._worker = worker
         self._conn = parent
-        self._server = JournalServer(parent, self._mirror_path, self._release, self._clock)
+        self._server = JournalServer(
+            parent, self._mirror_path, self._release, self._clock, self._state
+        )
         self._journal_fd = parent.fileno()
         self._selector.register(self._journal_fd, selectors.EVENT_READ, "journal")
         pidfd = worker.fileno()

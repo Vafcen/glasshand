@@ -50,7 +50,7 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PL", "TID"]
 ban-relative-imports = "all"
 
 # Banned APIs (QUALITY.md §3). `subprocess` is allowed only in the `launch`
-# module, added with its per-file ignore when that module exists (phase 2).
+# module (per-file ignore below).
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "os.system".msg = "Use a fixed argv with no shell; os.system is banned."
 "subprocess".msg = "subprocess is banned outside the launch module."
@@ -61,6 +61,8 @@ ban-relative-imports = "all"
 # They are caught by the S rules (S102 exec, S307 eval) and by bandit.
 
 [tool.ruff.lint.per-file-ignores]
+# The only module that may start processes: `launch` (fixed argv from config, no shell).
+"src/glasshand/server/launch.py" = ["TID251"]
 "tests/**" = [
     "S101",    # assert is the point of a test
     "PLR2004", # magic values are normal in test expectations

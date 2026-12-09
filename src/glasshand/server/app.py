@@ -1,0 +1,997 @@
+"""The worker's MCP tools: status, windows, screenshot, act and launch (DESIGN.md §3).
+
+This module decides and formats; every effect goes through an injected service (desktop facts,
+keyboard, pointer, screenshots, the guardian link, the launcher, audit, rate limiter), so it is
+tested with fakes. ``server/worker.py`` wires the real ones.
+
+Every ``act`` step passes the same gates, in this order (THREAT_MODEL.md §5.3-5.5):
+
+1. stopped? (local latch, the stop file, then the guardian's ``STATE``: a stop is latched and an
+   unreachable guardian counts as a stop);
+2. user active? (the guardian saw physical input in the last 3 s);
+3. screen locked? (fails closed);
+4. policy on the target window: allowlist (WM_CLASS + executable + X-Resource PID), sensitive
+   windows, forbidden chords, and the phase-2 rule that typing needs ``type_without_a11y``;
+5. rate limiter (the batch's ``act`` token is taken at step 1);
+6. the input module.
+
+While text is typed, gates 1-2 and the focused window are re-checked before every character, so
+an emergency stop, user input or a focus change aborts at the next character.
+
+The batch stops at the first error: ``error STEP i/n CODE: message · done: k`` plus the changes of
+the completed steps. Every step is audited: typed text only as length and character classes,
+window titles never.
+
+The handlers run on the event loop's thread and block it while X work is done. That is deliberate:
+there is one client, requests are serialised anyway, all X access stays on one thread (the facade
+is not thread-safe), and a signal handler that raises reaches the running step so its ``finally``
+blocks release every key.
+"""
+
+import asyncio
+import base64
+import logging
+import math
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+import mcp_types as types
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+
+from glasshand import __version__
+from glasshand.config import AppConfig, Config
+from glasshand.config import Limits as ConfigLimits
+from glasshand.errors import ErrorCode, GlasshandError, format_error
+from glasshand.guardian.journal import GuardianState, JournalError
+from glasshand.guardian.stopfile import stop_requested
+from glasshand.input.keyboard import BeforeChunk, FocusCheck
+from glasshand.security.audit import AuditLog, Point, SecurityEvent, StepType, Target
+from glasshand.security.policy import (
+    ChordError,
+    check_window,
+    is_forbidden,
+    is_sensitive_window,
+    key_allowed_in_sensitive,
+    parse_chord,
+)
+from glasshand.security.ratelimit import LimitKind, RateLimiter, check_batch_size
+from glasshand.security.ratelimit import Limits as RateLimits
+from glasshand.server.changes import Snapshot, Thumbnail, sanitize, summarize
+from glasshand.server.schemas import TOOLS
+from glasshand.x11.capture import DEFAULT_MAX_SIDE, Screenshot
+from glasshand.x11.monitors import OFF_SCREEN, MonitorLayout
+from glasshand.x11.windows import WindowSnapshot
+
+_LOG = logging.getLogger(__name__)
+
+MAX_TYPE_CHARS: Final = 2000
+MAX_WAIT_MS: Final = 10_000
+MAX_SETTLE_MS: Final = 5000
+DEFAULT_SETTLE_MS: Final = 300
+DEFAULT_SCROLL_AMOUNT: Final = 3
+MAX_PACING_WAIT_S: Final = 2.0
+"""Longest pause the typing pacer waits for the rate limiter; a longer one is an error."""
+LAUNCH_POLL_S: Final = 0.1
+MAX_TITLE_CHARS: Final = 60
+MAX_CLASS_CHARS: Final = 24
+
+STOPPED_MESSAGE: Final = "emergency stop active; remove the stop file and restart the bridge"
+USER_ACTIVE_MESSAGE: Final = "user input in the last 3 s; retry later"
+
+_BUTTONS: Final = {"left": 1, "middle": 2, "right": 3}
+_RETURN_MODES: Final = ("changes", "none", "screenshot")
+_POLICY_CODES: Final = frozenset(
+    {
+        ErrorCode.APP_NOT_ALLOWED,
+        ErrorCode.PASSWORD_FIELD,
+        ErrorCode.FORBIDDEN_KEY,
+        ErrorCode.A11Y_UNAVAILABLE,
+    }
+)
+
+
+# --------------------------------------------------------------------------------------------
+# Services (real ones in server/worker.py, fakes in the unit tests)
+# --------------------------------------------------------------------------------------------
+
+
+class Desktop(Protocol):
+    """Read-mostly desktop facts and window activation."""
+
+    def layout(self) -> MonitorLayout: ...
+
+    def windows(self) -> tuple[WindowSnapshot, ...]:
+        """Managed windows in stacking order, bottom to top."""
+
+    def focused(self) -> WindowSnapshot | None: ...
+
+    def active_xid(self) -> int | None:
+        """The X id of the focused window (one cheap round trip; used per typed character)."""
+
+    def title(self, window: WindowSnapshot) -> str | None: ...
+
+    def activate(self, window_id: str) -> None: ...
+
+
+class Keys(Protocol):
+    """``input.keyboard.Keyboard``."""
+
+    def press_chord(self, chord: str) -> None: ...
+
+    def type_text(
+        self, text: str, focus_check: FocusCheck, *, before_chunk: BeforeChunk | None = None
+    ) -> None: ...
+
+
+class Mouse(Protocol):
+    """``input.pointer.Pointer``."""
+
+    def click(self, x: int, y: int, button: int = 1, count: int = 1) -> None: ...
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None: ...
+
+    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None: ...
+
+
+class Shots(Protocol):
+    """``x11.capture.Screenshots``."""
+
+    def capture(  # noqa: PLR0913 - mirrors Screenshots.capture
+        self,
+        *,
+        monitor: str | None = None,
+        window: str | None = None,
+        region: Sequence[int] | None = None,
+        in_screenshot: str | None = None,
+        max_side: int = DEFAULT_MAX_SIDE,
+        gray: bool = False,
+    ) -> Screenshot: ...
+
+    def to_root(self, screenshot_id: str | None, x: float, y: float) -> tuple[int, int]: ...
+
+
+class Guardian(Protocol):
+    """The worker's end of the journal (``JournalClient``), for ``STATE``."""
+
+    def state(self) -> GuardianState: ...
+
+
+class Launcher(Protocol):
+    """Starts an allowlisted app (``server/launch.py``)."""
+
+    def start(self, app: AppConfig) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Services:
+    """Everything the tools act through."""
+
+    config: Config
+    desktop: Desktop
+    keyboard: Keys
+    pointer: Mouse
+    screenshots: Shots
+    thumbnail: Callable[[str], Thumbnail | None]
+    """Masked grayscale thumbnail of a monitor (by id) for the change summary."""
+    guardian: Guardian
+    launcher: Launcher
+    audit: AuditLog
+    limiter: RateLimiter
+    stop_file: Path
+    screen_locked: Callable[[], Awaitable[bool]]
+    clock: Callable[[], float]
+    sleep: Callable[[float], None]
+    notices: tuple[str, ...] = ()
+    """Startup warnings shown by ``status`` (e.g. a stop hotkey that could not be grabbed)."""
+
+
+def app_for_window(config: Config, window: WindowSnapshot) -> AppConfig | None:
+    """The allowlisted app ``window`` belongs to (WM_CLASS + exe + PIDs), or ``None``."""
+    return next((app for app in config.apps if check_window(window.info, (app,)).allowed), None)
+
+
+def is_allowed_window(config: Config, window: WindowSnapshot) -> bool:
+    """Whether ``window`` belongs to an allowlisted app."""
+    return app_for_window(config, window) is not None
+
+
+def rate_limits(limits: ConfigLimits) -> RateLimits:
+    """The rate limiter settings for the configured limits (bursts keep their defaults)."""
+    return RateLimits(
+        act_rate=limits.act_per_s,
+        act_burst=limits.act_burst,
+        type_rate=limits.type_chars_per_s,
+        click_rate=limits.clicks_per_s,
+        screenshot_rate=limits.screenshots_per_s,
+        view_rate=limits.views_per_s,
+        launch_rate=limits.launches_per_s,
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------------------------
+
+
+def _invalid(message: str) -> GlasshandError:
+    return GlasshandError(ErrorCode.INVALID_ARGS, message)
+
+
+def _only(args: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
+    unknown = sorted(set(args) - allowed)
+    if unknown:
+        raise _invalid(f"unknown key(s) in {where}: {', '.join(unknown)}")
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _int(value: object, where: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise _invalid(f"{where} must be an integer {low}..{high}")
+    return value
+
+
+def _opt_str(args: Mapping[str, Any], key: str) -> str | None:
+    value = args.get(key)
+    if value is not None and (not isinstance(value, str) or not value):
+        raise _invalid(f"{key} must be a non-empty string")
+    return value
+
+
+def _point(value: object, where: str) -> tuple[int, int]:
+    if isinstance(value, str):
+        raise _invalid(f"{where}: element ids need the view tool (phase 3); use [x, y]")
+    if (
+        not isinstance(value, list)
+        or len(value) != 2  # noqa: PLR2004 - [x, y]
+        or not all(_is_int(v) for v in value)
+    ):
+        raise _invalid(f"{where} must be [x, y] with integers")
+    return int(value[0]), int(value[1])
+
+
+@dataclass(frozen=True, slots=True)
+class ClickStep:
+    point: tuple[int, int]
+    space: str | None
+    button: int
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TypeStep:
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class KeyStep:
+    chord: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScrollStep:
+    point: tuple[int, int]
+    space: str | None
+    direction: str
+    amount: int
+
+
+@dataclass(frozen=True, slots=True)
+class DragStep:
+    start: tuple[int, int]
+    end: tuple[int, int]
+    space: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FocusStep:
+    window: str
+
+
+@dataclass(frozen=True, slots=True)
+class WaitStep:
+    ms: int
+
+
+Step = ClickStep | TypeStep | KeyStep | ScrollStep | DragStep | FocusStep | WaitStep
+
+_STEP_TYPES: Final[dict[type, StepType]] = {
+    ClickStep: StepType.CLICK,
+    TypeStep: StepType.TYPE,
+    KeyStep: StepType.KEY,
+    ScrollStep: StepType.SCROLL,
+    DragStep: StepType.DRAG,
+    FocusStep: StepType.FOCUS,
+    WaitStep: StepType.WAIT,
+}
+_ACTIONS: Final = frozenset(step.value for step in StepType)
+_EXTRAS: Final[dict[str, frozenset[str]]] = {
+    "click": frozenset({"in", "button", "count"}),
+    "type": frozenset(),
+    "key": frozenset(),
+    "scroll": frozenset({"in", "at", "amount"}),
+    "drag": frozenset({"in"}),
+    "focus": frozenset(),
+    "wait": frozenset(),
+}
+
+
+def _parse_click(raw: Mapping[str, Any], value: object, space: str | None) -> Step:
+    button = raw.get("button", "left")
+    if button not in _BUTTONS:
+        raise _invalid("button must be left, right or middle")
+    count = _int(raw.get("count", 1), "count", 1, 3)
+    return ClickStep(_point(value, "click"), space, _BUTTONS[button], count)
+
+
+def _parse_type(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_TYPE_CHARS:
+        raise _invalid(f"type takes a string of 1..{MAX_TYPE_CHARS} characters")
+    return TypeStep(value)
+
+
+def _parse_key(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
+    if not isinstance(value, str) or not value:
+        raise _invalid("key takes a chord such as 'ctrl+s'")
+    return KeyStep(value)
+
+
+def _parse_scroll(raw: Mapping[str, Any], value: object, space: str | None) -> Step:
+    if value not in ("up", "down", "left", "right"):
+        raise _invalid("scroll takes up, down, left or right")
+    if "at" not in raw:
+        raise _invalid("scroll needs 'at': [x, y]")
+    amount = _int(raw.get("amount", DEFAULT_SCROLL_AMOUNT), "amount", 1, 50)
+    return ScrollStep(_point(raw["at"], "at"), space, str(value), amount)
+
+
+def _parse_drag(_raw: Mapping[str, Any], value: object, space: str | None) -> Step:
+    if not isinstance(value, list) or len(value) != 2:  # noqa: PLR2004 - two points
+        raise _invalid("drag takes [[x, y], [x, y]]")
+    return DragStep(_point(value[0], "drag start"), _point(value[1], "drag end"), space)
+
+
+def _parse_focus(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
+    if not isinstance(value, str) or not value.startswith("w"):
+        raise _invalid("focus takes a window id such as 'w2'")
+    return FocusStep(value)
+
+
+def _parse_wait(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
+    if isinstance(value, dict):
+        raise _invalid("wait until an element needs phase 3; use milliseconds")
+    return WaitStep(_int(value, "wait", 0, MAX_WAIT_MS))
+
+
+_PARSERS: Final[dict[str, Callable[[Mapping[str, Any], object, str | None], Step]]] = {
+    "click": _parse_click,
+    "type": _parse_type,
+    "key": _parse_key,
+    "scroll": _parse_scroll,
+    "drag": _parse_drag,
+    "focus": _parse_focus,
+    "wait": _parse_wait,
+}
+
+
+def parse_step(raw: object) -> Step:
+    """Validate one ``act`` step strictly (exactly one action key, no unknown keys)."""
+    if not isinstance(raw, dict):
+        raise _invalid("a step must be an object")
+    actions = [key for key in raw if key in _ACTIONS]
+    if len(actions) != 1:
+        raise _invalid(f"a step needs exactly one of {', '.join(sorted(_ACTIONS))}")
+    (action,) = actions
+    if "into" in raw:
+        raise _invalid("'into' needs element ids (phase 3)")
+    _only(raw, _EXTRAS[action] | {action}, f"{action} step")
+    return _PARSERS[action](raw, raw[action], _opt_str(raw, "in"))
+
+
+# --------------------------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------------------------
+
+
+def _class_of(window: WindowSnapshot) -> str:
+    name = window.info.wm_class or window.info.wm_instance or "?"
+    return sanitize(name, MAX_CLASS_CHARS).replace(" ", "_")
+
+
+def _text(text: str) -> list[types.ContentBlock]:
+    return [types.TextContent(text=text)]
+
+
+def _image(shot: Screenshot) -> types.ImageContent:
+    return types.ImageContent(
+        data=base64.b64encode(shot.png).decode("ascii"), mime_type="image/png"
+    )
+
+
+@dataclass(slots=True)
+class _Gate:
+    """What the policy stage resolved for one step: the window and root points it acts on."""
+
+    window: WindowSnapshot | None = None
+    points: tuple[tuple[int, int], ...] = ()
+
+
+# --------------------------------------------------------------------------------------------
+# The application
+# --------------------------------------------------------------------------------------------
+
+
+class App:
+    """Tool dispatch, gates, formatting and audit for one worker."""
+
+    def __init__(self, services: Services) -> None:
+        self._s = services
+        self._stopped = False
+        self._lock = asyncio.Lock()
+        self._handlers: dict[str, Callable[[Mapping[str, Any]], Awaitable[list[Any]]]] = {
+            "status": self._status,
+            "windows": self._windows,
+            "screenshot": self._screenshot,
+            "act": self._act,
+            "launch": self._launch,
+        }
+
+    # -- MCP surface -------------------------------------------------------------------
+
+    @staticmethod
+    def tools() -> list[types.Tool]:
+        """The tool list (``server/schemas.py``)."""
+        return [
+            types.Tool(name=t["name"], description=t["description"], input_schema=t["inputSchema"])
+            for t in TOOLS
+        ]
+
+    async def call(self, name: str, arguments: Mapping[str, Any] | None) -> types.CallToolResult:
+        """Run one tool call; every failure becomes one ``error ...`` line (never a traceback)."""
+        handler = self._handlers.get(name)
+        if handler is None:
+            line = format_error(_invalid(f"unknown tool {name!r}"))
+            return types.CallToolResult(content=_text(line), is_error=True)
+        async with self._lock:
+            started = self._s.clock()
+            result: ErrorCode | None = None
+            failed = True
+            try:
+                content = await handler(arguments or {})
+                failed = False
+            except _BatchFailed as exc:
+                content = exc.content
+            except GlasshandError as exc:
+                result = exc.code
+                content = _text(format_error(exc))
+            except Exception:
+                _LOG.exception("tool %s failed", name)
+                result = ErrorCode.INTERNAL
+                content = _text(format_error(GlasshandError(ErrorCode.INTERNAL)))
+            if name != "act":  # act audits its call and every step itself
+                try:
+                    self._s.audit.record(name, result=result, duration_ms=self._ms(started))
+                except OSError:
+                    _LOG.exception("audit log write failed")
+                    line = format_error(GlasshandError(ErrorCode.INTERNAL))
+                    return types.CallToolResult(content=_text(line), is_error=True)
+            return types.CallToolResult(content=content, is_error=failed)
+
+    # -- status and windows ------------------------------------------------------------
+
+    async def _status(self, args: Mapping[str, Any]) -> list[Any]:
+        _only(args, frozenset(), "status")
+        layout = self._s.desktop.layout()
+        parts = [f"glasshand {__version__}"]
+        parts.extend(
+            f"{m.id}{'*' if m.primary else ''} {m.width}x{m.height}+{m.x}+{m.y}"
+            for m in layout.monitors
+        )
+        focus = self._s.desktop.focused()
+        if focus is None:
+            parts.append("focus none")
+        elif self._allowed(focus):
+            parts.append(f'focus {focus.id} "{_class_of(focus)}" on {focus.monitor} (allowed)')
+        else:
+            parts.append(f"focus {focus.id} on {focus.monitor} (not allowed)")
+        stopped, active = self._flags()
+        parts.append(f"stopped: {stopped}")
+        parts.append(f"user active: {active}")
+        parts.extend(f"warning: {sanitize(n, 120)}" for n in self._s.notices)
+        return _text(" · ".join(parts))
+
+    def _flags(self) -> tuple[str, str]:
+        """``stopped`` and ``user active`` for ``status``; never raises."""
+        if self._stopped or stop_requested(self._s.stop_file):
+            return "yes", "unknown"
+        try:
+            state = self._s.guardian.state()
+        except JournalError:
+            return "unknown (guardian unreachable)", "unknown"
+        return ("yes" if state.stopped else "no"), ("yes" if state.user_active else "no")
+
+    async def _windows(self, args: Mapping[str, Any]) -> list[Any]:
+        _only(args, frozenset({"all"}), "windows")
+        show_all = args.get("all", False)
+        if not isinstance(show_all, bool):
+            raise _invalid("all must be a boolean")
+        lines: list[str] = []
+        for window in sorted(self._s.desktop.windows(), key=lambda w: (len(w.id), w.id)):
+            if self._allowed(window):
+                lines.append(self._window_line(window))
+            elif show_all:
+                lines.append(f"{window.id}{'*' if window.active else ''} [not allowed]")
+        if not lines:
+            return _text("no allowed windows" if not show_all else "no windows")
+        return _text("\n".join(lines))
+
+    def _window_line(self, window: WindowSnapshot) -> str:
+        """``w2* gedit "notes.txt - gedit" m1 200,120 900x700`` (allowed windows only)."""
+        title = sanitize(self._s.desktop.title(window) or "", MAX_TITLE_CHARS)
+        g = window.geometry
+        return (
+            f'{window.id}{"*" if window.active else ""} {_class_of(window)} "{title}" '
+            f"{window.monitor} {g.x},{g.y} {g.width}x{g.height}"
+        )
+
+    # -- screenshot --------------------------------------------------------------------
+
+    async def _screenshot(self, args: Mapping[str, Any]) -> list[Any]:
+        _only(args, frozenset({"monitor", "window", "region", "in", "max_side", "gray"}), "args")
+        region = args.get("region")
+        if region is not None and (
+            not isinstance(region, list)
+            or len(region) != 4  # noqa: PLR2004 - [x, y, w, h]
+            or not all(_is_int(v) for v in region)
+        ):
+            raise _invalid("region must be [x, y, w, h] with integers")
+        gray = args.get("gray", False)
+        if not isinstance(gray, bool):
+            raise _invalid("gray must be a boolean")
+        max_side = _int(args.get("max_side", DEFAULT_MAX_SIDE), "max_side", 256, 1568)
+        monitor, window, space = (
+            _opt_str(args, "monitor"),
+            _opt_str(args, "window"),
+            _opt_str(args, "in"),
+        )
+        self._check_stopped()
+        await self._check_unlocked()
+        self._s.limiter.acquire(LimitKind.SCREENSHOT)
+        shot = self._s.screenshots.capture(
+            monitor=monitor,
+            window=window,
+            region=region,
+            in_screenshot=space,
+            max_side=max_side,
+            gray=gray,
+        )
+        return [_image(shot), types.TextContent(text=shot.meta.summary)]
+
+    # -- launch ------------------------------------------------------------------------
+
+    async def _launch(self, args: Mapping[str, Any]) -> list[Any]:
+        _only(args, frozenset({"app"}), "launch")
+        name = args.get("app")
+        if not isinstance(name, str):
+            raise _invalid("app must be a string")
+        app = next((a for a in self._s.config.apps if a.name == name), None)
+        if app is None:
+            raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"{name!r} is not in the allowlist")
+        await self._check_live()
+        self._s.limiter.acquire(LimitKind.LAUNCH)
+        known = {w.xid for w in self._s.desktop.windows()}
+        self._s.launcher.start(app)
+        deadline = self._s.clock() + self._s.config.limits.launch_timeout_s
+        while True:
+            for window in self._s.desktop.windows():
+                if window.xid not in known and check_window(window.info, (app,)).allowed:
+                    return _text(self._window_line(window))
+            if self._s.clock() >= deadline:
+                timeout = self._s.config.limits.launch_timeout_s
+                msg = f"no window of {app.name} appeared within {timeout:g} s"
+                raise GlasshandError(ErrorCode.TIMEOUT, msg)
+            self._s.sleep(LAUNCH_POLL_S)
+
+    # -- act ---------------------------------------------------------------------------
+
+    async def _act(self, args: Mapping[str, Any]) -> list[Any]:
+        started = self._s.clock()
+        try:
+            content, failure = await self._run_batch(args)
+        except GlasshandError as exc:
+            self._audit_call(exc.code, started)
+            raise
+        self._audit_call(failure, started)
+        if failure is not None:
+            raise _BatchFailed(content)
+        return content
+
+    def _audit_call(self, result: ErrorCode | None, started: float) -> None:
+        try:
+            self._s.audit.record("act", result=result, duration_ms=self._ms(started))
+        except OSError:
+            _LOG.exception("audit log write failed")
+
+    async def _run_batch(self, args: Mapping[str, Any]) -> tuple[list[Any], ErrorCode | None]:
+        _only(args, frozenset({"steps", "return", "settle_ms"}), "act")
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list):
+            raise _invalid("steps must be a list")
+        check_batch_size(len(raw_steps), self._s.config.limits.steps_per_batch)
+        mode = args.get("return", "changes")
+        if mode == "view":
+            raise _invalid("return 'view' needs the view tool (phase 3)")
+        if mode not in _RETURN_MODES:
+            raise _invalid("return must be changes, none or screenshot")
+        settle_ms = _int(args.get("settle_ms", DEFAULT_SETTLE_MS), "settle_ms", 0, MAX_SETTLE_MS)
+        total = len(raw_steps)
+        steps: list[Step] = []
+        for index, raw in enumerate(raw_steps):
+            try:
+                steps.append(parse_step(raw))
+            except GlasshandError as exc:
+                return _text(f"{format_error(exc, step=(index + 1, total))} · done: 0"), exc.code
+
+        batch = _Batch(self, steps, mode == "changes", self._s.clock() + self._act_budget())
+        error = await batch.run()
+        done = batch.done
+        if error is None:
+            head = f"ok {done}/{total}"
+        else:
+            head = f"{format_error(error, step=(done + 1, total))} · done: {done}"
+        content: list[Any] = []
+        if done and mode != "none":
+            self._s.sleep(settle_ms / 1000)
+        if batch.before is not None and done:
+            head += f" · {summarize(batch.before, self._snapshot(batch.monitor))}"
+        if mode == "screenshot" and done:
+            try:
+                self._s.limiter.acquire(LimitKind.SCREENSHOT)
+                shot = self._s.screenshots.capture()
+            except GlasshandError as exc:
+                head += f" · screenshot: {format_error(exc)}"
+            else:
+                content.append(_image(shot))
+                head += f" · {shot.meta.summary}"
+        content.insert(0, types.TextContent(text=head))
+        return content, (None if error is None else error.code)
+
+    def _act_budget(self) -> float:
+        return self._s.config.limits.act_timeout_s
+
+    # -- gates -------------------------------------------------------------------------
+
+    def _check_stopped(self) -> None:
+        """Gate 1 alone (used by ``screenshot``): stop latch, stop file, guardian stop."""
+        self._guardian_state()
+
+    async def _check_live(self) -> None:
+        """Gates 1-3: not stopped, no user activity, screen unlocked."""
+        if self._guardian_state().user_active:
+            raise GlasshandError(ErrorCode.USER_ACTIVE, USER_ACTIVE_MESSAGE)
+        await self._check_unlocked()
+
+    def _guardian_state(self) -> GuardianState:
+        """Raise ``STOPPED`` (and latch it) if any stop source says so; else the state.
+
+        Sources, cheapest first: the local latch, the stop file, the guardian. An unreachable
+        guardian counts as a stop (fail closed).
+        """
+        state: GuardianState | None = None
+        if not self._stopped and not stop_requested(self._s.stop_file):
+            try:
+                state = self._s.guardian.state()
+            except JournalError:
+                _LOG.exception("guardian unreachable; treating the bridge as stopped")
+        if state is None or state.stopped:
+            self._stopped = True
+            raise GlasshandError(ErrorCode.STOPPED, STOPPED_MESSAGE)
+        return state
+
+    def _check_still(self, xid: int) -> bool:
+        """Per-character check while typing: gates 1-2, then the focused window."""
+        if self._guardian_state().user_active:
+            raise GlasshandError(ErrorCode.USER_ACTIVE, USER_ACTIVE_MESSAGE)
+        return self._s.desktop.active_xid() == xid
+
+    async def _check_unlocked(self) -> None:
+        if await self._s.screen_locked():
+            raise GlasshandError(ErrorCode.SCREEN_LOCKED, "the screen is locked")
+
+    # -- policy helpers ----------------------------------------------------------------
+
+    def _app_of(self, window: WindowSnapshot) -> AppConfig | None:
+        return app_for_window(self._s.config, window)
+
+    def _allowed(self, window: WindowSnapshot) -> bool:
+        return self._app_of(window) is not None
+
+    def _snapshot(self, monitor: str) -> Snapshot:
+        desktop = self._s.desktop
+        windows = desktop.windows()
+        focus = desktop.focused()
+        allowed = focus is not None and self._allowed(focus)
+        return Snapshot(
+            focus_id=None if focus is None else focus.id,
+            wm_class=_class_of(focus) if focus is not None and allowed else None,
+            title=desktop.title(focus) if focus is not None and allowed else None,
+            window_ids=frozenset(w.id for w in windows),
+            thumbnail=self._thumbnail(monitor),
+        )
+
+    def _thumbnail(self, monitor: str) -> Thumbnail | None:
+        try:
+            return self._s.thumbnail(monitor)
+        except Exception:  # the summary is best effort; the step already happened
+            _LOG.exception("thumbnail capture failed")
+            return None
+
+    def _ms(self, started: float) -> int:
+        return max(0, math.ceil((self._s.clock() - started) * 1000))
+
+
+class _BatchFailed(Exception):
+    """An ``act`` batch that stopped at an error: its content is already formatted."""
+
+    def __init__(self, content: list[Any]) -> None:
+        super().__init__("batch failed")
+        self.content = content
+
+
+class _Batch:
+    """One ``act`` batch: runs the steps through the gates, audits each one."""
+
+    def __init__(self, app: App, steps: list[Step], changes: bool, deadline: float) -> None:
+        self._app = app
+        self._s = app._s
+        self._steps = steps
+        self._changes = changes
+        self._deadline = deadline
+        self.done = 0
+        self.before: Snapshot | None = None
+        self.monitor = "m1"
+
+    async def run(self) -> GlasshandError | None:
+        for index, step in enumerate(self._steps):
+            started = self._s.clock()
+            gate = _Gate()
+            try:
+                if started > self._deadline:
+                    raise GlasshandError(ErrorCode.TIMEOUT, "act exceeded its time budget")
+                await self._step(step, index == 0, gate)
+            except GlasshandError as exc:
+                self._audit(step, gate, exc.code, started)
+                return exc
+            except Exception:
+                _LOG.exception("act step failed")
+                error = GlasshandError(ErrorCode.INTERNAL)
+                self._audit(step, gate, error.code, started)
+                return error
+            self.done += 1
+            try:
+                self._audit(step, gate, None, started)
+            except OSError:
+                _LOG.exception("audit log write failed")
+                return GlasshandError(ErrorCode.INTERNAL)
+        return None
+
+    def _audit(self, step: Step, gate: _Gate, result: ErrorCode | None, started: float) -> None:
+        """One record per step; policy denials at level ``security``. Typed text never kept."""
+        audit = self._s.audit
+        kind = _STEP_TYPES[type(step)]
+        window = gate.window
+        target = None if window is None else Target(window=window.id, wm_class=window.info.wm_class)
+        duration = self._app._ms(started)
+        if result in _POLICY_CODES:
+            audit.record_security(
+                SecurityEvent.POLICY_DENIAL,
+                "act",
+                step=kind,
+                target=target,
+                result=result,
+                duration_ms=duration,
+            )
+        elif isinstance(step, TypeStep):
+            audit.record_type("act", step.text, target=target, result=result, duration_ms=duration)
+        else:
+            audit.record(
+                "act",
+                step=kind,
+                target=target,
+                points=[Point(x, y) for x, y in gate.points],
+                keys=[step.chord] if isinstance(step, KeyStep) else (),
+                result=result,
+                duration_ms=duration,
+            )
+
+    async def _step(self, step: Step, first: bool, gate: _Gate) -> None:
+        app = self._app
+        # Gates 1-3.
+        await app._check_live()
+        # Gate 4: policy on the target.
+        self._policy(step, gate)
+        # Gate 5: rate limiter.
+        limiter = self._s.limiter
+        if first:
+            limiter.acquire(LimitKind.ACT)
+        if isinstance(step, ClickStep):
+            limiter.acquire(LimitKind.CLICK, step.count)
+        elif isinstance(step, ScrollStep | DragStep):
+            limiter.acquire(LimitKind.CLICK)
+        if self._changes and self.before is None:
+            self._start_changes()
+        # Gate 6: input.
+        self._input(step, gate)
+
+    def _start_changes(self) -> None:
+        focus = self._s.desktop.focused()
+        layout = self._s.desktop.layout()
+        monitor = focus.monitor if focus is not None else OFF_SCREEN
+        if monitor == OFF_SCREEN:
+            primary = next((m for m in layout.monitors if m.primary), None)
+            monitor = primary.id if primary is not None else "m1"
+        self.monitor = monitor
+        self.before = self._app._snapshot(monitor)
+
+    # -- gate 4 ------------------------------------------------------------------------
+
+    def _policy(self, step: Step, gate: _Gate) -> None:
+        if isinstance(step, ClickStep | ScrollStep):
+            gate.points = (self._root(step.point, step.space),)
+        elif isinstance(step, DragStep):
+            gate.points = (self._root(step.start, step.space), self._root(step.end, step.space))
+        if gate.points:
+            self._pointer_targets(gate)
+        elif isinstance(step, TypeStep):
+            self._keyboard_target(gate, navigation=False)
+        elif isinstance(step, KeyStep):
+            self._check_chord(step.chord)
+            self._keyboard_target(gate, navigation=key_allowed_in_sensitive(step.chord))
+        elif isinstance(step, FocusStep):
+            window = next((w for w in self._s.desktop.windows() if w.id == step.window), None)
+            if window is None:
+                raise GlasshandError(ErrorCode.STALE_ID, f"window {step.window} no longer exists")
+            gate.window = window
+            self._require_allowed(window)
+
+    def _root(self, point: tuple[int, int], space: str | None) -> tuple[int, int]:
+        return self._s.screenshots.to_root(space, point[0], point[1])
+
+    def _pointer_targets(self, gate: _Gate) -> None:
+        """Every point must be on a monitor and on top of an allowed window."""
+        layout = self._s.desktop.layout()
+        for x, y in gate.points:
+            if layout.classify(x, y) == OFF_SCREEN:
+                raise GlasshandError(ErrorCode.OFF_SCREEN, f"point {x},{y} is not on a monitor")
+        stacked = self._s.desktop.windows()
+        for x, y in gate.points:
+            window = next(
+                (w for w in reversed(stacked) if _contains(w, x, y)),
+                None,
+            )
+            if window is None:
+                raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"no app window at {x},{y}")
+            gate.window = gate.window or window
+            self._require_allowed(window)
+
+    def _keyboard_target(self, gate: _Gate, *, navigation: bool) -> None:
+        """Keys go to the focused window: allowed, not sensitive, classifiable (phase 2)."""
+        window = self._s.desktop.focused()
+        if window is None:
+            raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, "no window has the focus")
+        gate.window = window
+        app = self._require_allowed(window)
+        if navigation:
+            return
+        if is_sensitive_window(window.info):
+            raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
+        if not app.type_without_a11y:
+            raise GlasshandError(
+                ErrorCode.A11Y_UNAVAILABLE,
+                f"cannot classify the focused field of {app.name} without AT-SPI (phase 3); "
+                "typing needs type_without_a11y in the config",
+            )
+
+    def _require_allowed(self, window: WindowSnapshot) -> AppConfig:
+        app = self._app._app_of(window)
+        if app is None:
+            raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"{window.id} is not allowed")
+        return app
+
+    def _check_chord(self, chord: str) -> None:
+        try:
+            parse_chord(chord)
+            forbidden = is_forbidden(
+                chord,
+                self._s.config.policy.extra_forbidden_chords,
+                self._s.config.hotkeys.stop,
+            )
+        except ChordError as exc:
+            raise _invalid(f"bad chord: {exc}") from None
+        if forbidden:
+            raise GlasshandError(ErrorCode.FORBIDDEN_KEY, f"{sanitize(chord, 40)} is forbidden")
+
+    # -- gate 6 ------------------------------------------------------------------------
+
+    def _input(self, step: Step, gate: _Gate) -> None:
+        if isinstance(step, ClickStep):
+            (x, y), *_ = gate.points
+            self._s.pointer.click(x, y, step.button, step.count)
+        elif isinstance(step, ScrollStep):
+            (x, y), *_ = gate.points
+            self._s.pointer.scroll(x, y, step.direction, step.amount)
+        elif isinstance(step, DragStep):
+            start, end = gate.points
+            self._s.pointer.drag(start, end)
+        elif isinstance(step, TypeStep):
+            assert gate.window is not None  # noqa: S101 - set by the policy stage
+            xid = gate.window.xid
+            self._s.keyboard.type_text(
+                step.text,
+                lambda: self._app._check_still(xid),
+                before_chunk=self._pace,
+            )
+        elif isinstance(step, KeyStep):
+            self._s.keyboard.press_chord(step.chord)
+        elif isinstance(step, FocusStep):
+            self._s.desktop.activate(step.window)
+        else:
+            self._wait(step.ms / 1000)
+
+    def _pace(self, chars: int) -> None:
+        """Typing pacer: wait for the limiter's tokens (bounded), then let the chunk go."""
+        while True:
+            try:
+                self._s.limiter.acquire(LimitKind.TYPE, chars)
+            except GlasshandError as exc:
+                wait_s = (exc.retry_after_ms or 0) / 1000
+                if exc.retry_after_ms is None or wait_s > MAX_PACING_WAIT_S:
+                    raise
+                self._wait(wait_s)
+            else:
+                return
+
+    def _wait(self, seconds: float) -> None:
+        if self._s.clock() + seconds > self._deadline:
+            raise GlasshandError(ErrorCode.TIMEOUT, "act exceeded its time budget")
+        self._s.sleep(seconds)
+
+
+def _contains(window: WindowSnapshot, x: int, y: int) -> bool:
+    g = window.geometry
+    return g.x <= x < g.x + g.width and g.y <= y < g.y + g.height
+
+
+# --------------------------------------------------------------------------------------------
+# MCP server
+# --------------------------------------------------------------------------------------------
+
+
+def build_server(app: App) -> Server[Any]:
+    """The low-level MCP server for ``app`` (no OpenTelemetry middleware)."""
+
+    async def list_tools(
+        _ctx: Any, _params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=app.tools())
+
+    async def call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        return await app.call(params.name, params.arguments)
+
+    server: Server[Any] = Server(
+        "glasshand", version=__version__, on_list_tools=list_tools, on_call_tool=call_tool
+    )
+    server.middleware.clear()
+    return server
+
+
+async def serve_stdio(app: App) -> None:
+    """Serve ``app`` over this process's stdin/stdout until the client closes stdin."""
+    server = build_server(app)
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
