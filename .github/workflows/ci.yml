@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # PR branches run once, via pull_request; main is re-checked after each merge.
   push:
+    branches: [main]
   pull_request:
   schedule:
     # Weekly: full checks plus pip-audit, to catch CVEs published after the last push.
