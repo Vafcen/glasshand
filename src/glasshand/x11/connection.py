@@ -51,6 +51,8 @@ _MAX_KEYCODE = 255
 _KEYMAP_BYTES = 32
 _XRES_MIN_VERSION = (1, 2)  # XResQueryClientIds appeared in X-Resource 1.2.
 _ACTIVE_WINDOW_SOURCE_PAGER = 2  # EWMH source indication: a pager/tool, not an application.
+_ALL_PLANES = 0xFFFFFFFF
+_BITS_PER_PIXEL = 32
 _ROOT_DESTINATION_MASK = X.SubstructureRedirectMask | X.SubstructureNotifyMask
 
 MASK_SHIFT = int(X.ShiftMask)
@@ -90,6 +92,15 @@ class Geometry:
     y: int
     width: int
     height: int
+
+
+@dataclass(frozen=True, slots=True)
+class RawImage:
+    """Pixels of a root-window rectangle: ``rgb`` holds ``width * height * 3`` bytes, row by row."""
+
+    width: int
+    height: int
+    rgb: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +345,38 @@ class XConnection:
     def fileno(self) -> int:
         """File descriptor of the X socket, for ``select``."""
         return int(self._display.fileno())
+
+    def root_image(self, x: int, y: int, width: int, height: int) -> RawImage:
+        """Grab the root-window rectangle as RGB bytes (``GetImage``, ZPixmap).
+
+        The rectangle must lie inside the root window. Only 32-bit-per-pixel TrueColor visuals
+        with the usual 0xRRGGBB masks are supported (every modern X server); otherwise
+        ``XConnectionError``. The image is what is on screen, so it includes overlapping windows.
+        """
+        if width <= 0 or height <= 0:
+            msg = f"image size {width}x{height} must be positive"
+            raise ValueError(msg)
+        with self._budget():
+            reply = self._root.get_image(x, y, width, height, X.ZPixmap, _ALL_PLANES)
+            info = self._display.display.info
+            depth = int(reply.depth)
+            data = bytes(reply.data)
+            fmt = next((f for f in info.pixmap_formats if int(f.depth) == depth), None)
+            lsb_first = int(info.image_byte_order) == X.LSBFirst
+        if (
+            fmt is None
+            or int(fmt.bits_per_pixel) != _BITS_PER_PIXEL
+            or len(data) < (width * height * 4)
+        ):
+            msg = f"unsupported root image format (depth {depth})"
+            raise XConnectionError(msg)
+        rgb = bytearray(width * height * 3)
+        # Pixels are 4 bytes: B, G, R, pad on a little-endian server; pad, R, G, B otherwise.
+        red, green, blue = (2, 1, 0) if lsb_first else (1, 2, 3)
+        rgb[0::3] = data[red : width * height * 4 : 4]
+        rgb[1::3] = data[green : width * height * 4 : 4]
+        rgb[2::3] = data[blue : width * height * 4 : 4]
+        return RawImage(width=width, height=height, rgb=bytes(rgb))
 
     # -- RandR monitors --------------------------------------------------------------
 
