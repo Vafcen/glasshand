@@ -379,7 +379,7 @@ async def _read_subtree(
 ) -> tuple[dict[ObjectRef, _Raw], bool]:
     """Raw nodes in breadth-first order (``dict`` keeps it) and whether the read is partial."""
     items = await _read_cache(reader, app)
-    if items is not None and frame in items:
+    if items is not None and frame in items and _cache_is_complete(items, frame):
         raws, partial = _bfs_from_cache(items, frame, cap)
     else:
         raws, partial = await _walk(reader, frame, cap)
@@ -440,6 +440,27 @@ def _parse_cache_item(entry: Any, bus_name: str) -> tuple[_Raw, ObjectRef, int] 
     except (IndexError, TypeError, ValueError):
         return None
     return raw, parent, index
+
+
+def _cache_is_complete(items: dict[ObjectRef, _Raw], frame: ObjectRef) -> bool:
+    """Whether the cache holds every child of every node the read would descend into.
+
+    GTK4 fills its cache lazily: an object appears there only once it has been exported, so a
+    container may report seven children while the cache holds one. Trusting such a cache would
+    silently drop most of the window (password entries included), so the walk is used instead.
+    """
+    queue = deque([frame])
+    seen = {frame}
+    while queue:
+        raw = items[queue.popleft()]
+        if not _descends(raw, frame):
+            continue
+        if len(raw.kids) != raw.child_count or any(kid not in items for kid in raw.kids):
+            return False
+        fresh = [kid for kid in raw.kids if kid not in seen]
+        seen.update(fresh)
+        queue.extend(fresh)
+    return True
 
 
 def _bfs_from_cache(

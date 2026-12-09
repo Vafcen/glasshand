@@ -628,6 +628,27 @@ def test_empty_cache_reply_falls_back() -> None:
     assert bus.members("GetAll") == [] and read(bus).node_count == 8
 
 
+def test_lazily_filled_cache_falls_back_to_the_walk() -> None:
+    """GTK4 caches objects only once exported: a panel with 5 children may list just one."""
+    bus = FakeBus(keylog())
+    bus.cache_override = [item for item in bus.items() if item[0][1] not in {"/pw", "/btn"}]
+    root = read(bus).root or pytest.fail("no root")
+    assert bus.members("GetAll")  # the walk ran
+    assert find(root, "Password").role == "password text"
+    assert not any(c[1] == "/pw" and c[3] == "GetText" for c in bus.calls)
+
+
+def test_cache_missing_a_listed_child_falls_back_to_the_walk() -> None:
+    bus = FakeBus(keylog())
+    items = bus.items()
+    for item in items:
+        if item[0][1] == "/pw":
+            item[2] = (BUS, "/elsewhere")  # still counted by /p, but not under it
+    bus.cache_override = items
+    assert read(bus).node_count == 8
+    assert bus.members("GetAll")
+
+
 def test_unknown_role_numbers_are_unknown() -> None:
     bus = FakeBus(keylog())
     items = bus.items()
