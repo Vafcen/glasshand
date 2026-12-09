@@ -1,0 +1,250 @@
+"""Typed facade over python-xlib (DESIGN.md §1.2, §5, §6).
+
+This is the only module in ``src/`` that imports ``Xlib``. Everything it exposes uses plain
+Python types or small frozen dataclasses, so the rest of the code base stays clean under
+``mypy --strict``.
+
+Safety properties:
+
+* The keyboard mapping is read-only. There is deliberately no operation that alters the
+  keymap, the modifier mapping or the pointer mapping, and a unit test greps this file to
+  keep it that way.
+* The display is always named explicitly; ``DISPLAY`` is never consulted.
+* Every ``fake_*`` call is followed by a round trip (``sync``), so the server has processed
+  the event when the call returns.
+
+Time budget (DESIGN.md §6, "single X request: 1 s"):
+
+python-xlib blocks in ``select`` without a timeout while it waits for a reply, so a frozen
+X server would hang the caller. Each request here runs under a watchdog: if it takes longer
+than the budget, the connection's socket is shut down, which wakes the blocked call, and
+``GlasshandError(TIMEOUT)`` is raised. The connection is unusable afterwards (open a new
+one). Bounded: every request issued after ``open`` (replies, flushes, syncs). Not bounded:
+``open`` itself (the connection handshake happens inside python-xlib before a socket is
+available to interrupt); it talks to a local socket, so this only matters for a hung server.
+"""
+
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from typing import Any, Self
+
+from Xlib import X
+from Xlib import display as xdisplay
+from Xlib import error as xerror
+
+from glasshand.errors import ErrorCode, GlasshandError
+
+DEFAULT_TIMEOUT_S = 1.0
+"""Budget for a single X request (DESIGN.md §6). Callers may only lower it."""
+
+_BUTTON_MASK_SHIFT = 8  # Button1Mask is bit 8 of the pointer state mask.
+_MAX_BUTTON = 5
+_MAX_KEYCODE = 255
+_KEYMAP_BYTES = 32
+
+
+class XConnectionError(Exception):
+    """The X connection could not be opened, lacks XTEST, or is closed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Geometry:
+    """Position and size of a window, in pixels."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
+class PointerState:
+    """Result of ``QueryPointer`` in root coordinates.
+
+    ``mask`` is the raw X state mask (modifiers and buttons).
+    """
+
+    x: int
+    y: int
+    mask: int
+
+    @property
+    def buttons_down(self) -> frozenset[int]:
+        """Buttons 1..5 currently held, derived from the mask."""
+        return frozenset(
+            button
+            for button in range(1, _MAX_BUTTON + 1)
+            if self.mask & (1 << (_BUTTON_MASK_SHIFT + button - 1))
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KeyboardMapping:
+    """Keysyms for keycodes ``min_keycode``..``max_keycode`` inclusive.
+
+    ``keysyms[i]`` holds the keysyms (one per level/group column) of keycode
+    ``min_keycode + i``; 0 means NoSymbol.
+    """
+
+    min_keycode: int
+    max_keycode: int
+    keysyms: tuple[tuple[int, ...], ...]
+
+    def for_keycode(self, keycode: int) -> tuple[int, ...]:
+        """Return the keysyms of ``keycode``; raise ``KeyError`` if out of range."""
+        if not self.min_keycode <= keycode <= self.max_keycode:
+            raise KeyError(keycode)
+        return self.keysyms[keycode - self.min_keycode]
+
+
+class XConnection:
+    """One connection to one X display. Not thread-safe; use from a single thread."""
+
+    def __init__(self, display: Any, timeout_s: float) -> None:
+        self._display = display
+        self._timeout_s = timeout_s
+        self._root = display.screen().root
+        self._min_keycode = int(display.display.info.min_keycode)
+        self._max_keycode = int(display.display.info.max_keycode)
+        self._closed = False
+        self._timed_out = False
+
+    @classmethod
+    def open(cls, display: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> Self:
+        """Connect to ``display`` (for example ``":99"``) and require the XTEST extension.
+
+        ``display`` is mandatory and never defaults to ``DISPLAY``. ``timeout_s`` is the
+        per-request budget; it can only be lowered from the 1 s default.
+        """
+        if not display.strip():
+            msg = "an explicit display string is required"
+            raise ValueError(msg)
+        if not 0 < timeout_s <= DEFAULT_TIMEOUT_S:
+            msg = f"timeout_s must be in (0, {DEFAULT_TIMEOUT_S}]"
+            raise ValueError(msg)
+        try:
+            disp = xdisplay.Display(display)
+        except (xerror.DisplayError, OSError) as exc:
+            msg = f"cannot open X display {display!r}"
+            raise XConnectionError(msg) from exc
+        if not disp.has_extension("XTEST"):
+            disp.close()
+            msg = f"X display {display!r} has no XTEST extension"
+            raise XConnectionError(msg)
+        return cls(disp, timeout_s)
+
+    # -- lifecycle -------------------------------------------------------------------
+
+    def close(self) -> None:
+        """Close the connection. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        # The connection may already be torn down by a timeout or by the server.
+        with suppress(OSError, xerror.ConnectionClosedError):
+            self._display.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    # -- input (XTest) ---------------------------------------------------------------
+
+    def fake_key(self, keycode: int, press: bool) -> None:
+        """Press (``True``) or release (``False``) ``keycode`` through XTest."""
+        if not self._min_keycode <= keycode <= self._max_keycode:
+            msg = f"keycode {keycode} outside {self._min_keycode}..{self._max_keycode}"
+            raise ValueError(msg)
+        event = X.KeyPress if press else X.KeyRelease
+        self._fake_input(event, keycode, 0, 0)
+
+    def fake_button(self, button: int, press: bool) -> None:
+        """Press (``True``) or release (``False``) pointer ``button`` (1..255) via XTest."""
+        if not 1 <= button <= _MAX_KEYCODE:
+            msg = f"button {button} outside 1..{_MAX_KEYCODE}"
+            raise ValueError(msg)
+        event = X.ButtonPress if press else X.ButtonRelease
+        self._fake_input(event, button, 0, 0)
+
+    def fake_motion(self, x: int, y: int) -> None:
+        """Move the pointer to absolute root coordinates (``x``, ``y``) via XTest."""
+        self._fake_input(X.MotionNotify, 0, x, y)
+
+    def _fake_input(self, event_type: int, detail: int, x: int, y: int) -> None:
+        with self._budget():
+            self._display.xtest_fake_input(event_type, detail=detail, root=self._root, x=x, y=y)
+            self._display.sync()
+
+    # -- queries ---------------------------------------------------------------------
+
+    def keyboard_mapping(self) -> KeyboardMapping:
+        """Read the whole keyboard mapping (read-only)."""
+        count = self._max_keycode - self._min_keycode + 1
+        with self._budget():
+            raw = self._display.get_keyboard_mapping(self._min_keycode, count)
+        return KeyboardMapping(
+            min_keycode=self._min_keycode,
+            max_keycode=self._max_keycode,
+            keysyms=tuple(tuple(int(sym) for sym in column) for column in raw),
+        )
+
+    def query_keymap(self) -> frozenset[int]:
+        """Return the keycodes the server currently considers down."""
+        with self._budget():
+            bits = self._display.query_keymap()
+        down: set[int] = set()
+        for index in range(min(len(bits), _KEYMAP_BYTES)):
+            for bit in range(8):
+                if int(bits[index]) & (1 << bit):
+                    down.add(index * 8 + bit)
+        return frozenset(down)
+
+    def query_pointer(self) -> PointerState:
+        """Return the pointer position (root coordinates) and button/modifier mask."""
+        with self._budget():
+            reply = self._root.query_pointer()
+            return PointerState(x=int(reply.root_x), y=int(reply.root_y), mask=int(reply.mask))
+
+    def root_geometry(self) -> Geometry:
+        """Return the geometry of the root window (the whole virtual screen)."""
+        with self._budget():
+            reply = self._root.get_geometry()
+            return Geometry(
+                x=int(reply.x),
+                y=int(reply.y),
+                width=int(reply.width),
+                height=int(reply.height),
+            )
+
+    # -- time budget -----------------------------------------------------------------
+
+    def _on_timeout(self) -> None:
+        self._timed_out = True
+        # SHUT_RDWR wakes the blocked select; the socket may already be gone.
+        with suppress(OSError):
+            self._display.display.socket.shutdown(2)
+
+    @contextmanager
+    def _budget(self) -> Iterator[None]:
+        """Run one X request under the time budget; see the module docstring."""
+        if self._closed:
+            msg = "X connection is closed"
+            raise XConnectionError(msg)
+        if self._timed_out:
+            msg = "X connection was shut down after a timeout"
+            raise XConnectionError(msg)
+        timer = threading.Timer(self._timeout_s, self._on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        except Exception as exc:
+            if self._timed_out:
+                raise GlasshandError(ErrorCode.TIMEOUT, "X request timed out") from exc
+            raise
+        finally:
+            timer.cancel()
