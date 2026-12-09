@@ -111,7 +111,7 @@ def launch_keylog(bridge: Bridge) -> str:
     text = McpProcess.text(result)
     assert not result.get("isError"), f"{text}\n{bridge.log()}"
     wait_for_event(bridge.keylog_out, "ready")
-    window_id = text.split()[0]
+    window_id = text.split()[0].rstrip("*")  # "*" marks the focused window
     assert window_id.startswith("w"), text
     return window_id
 
