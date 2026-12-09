@@ -1,0 +1,14 @@
+rules:
+  # QUALITY.md section 4.2 (O1): the bridge never reads or writes the GNOME
+  # accessibility toggles and never drives gsettings, dconf or Orca. Turning
+  # the screen reader on crashed gnome-shell in the past (DESIGN.md, failure 2).
+  - id: glasshand-no-accessibility-toggle
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Do not touch the GNOME accessibility toggles, gsettings/dconf or Orca from
+      the bridge (DESIGN.md intro, the two historical failures; QUALITY.md 4.2).
+    paths:
+      include:
+        - src/
+    pattern-regex: '(?i)\b(screen-reader-enabled|toolkit-accessibility|ScreenReaderEnabled|gsettings|dconf|orca)\b'
