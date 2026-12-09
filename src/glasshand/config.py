@@ -7,6 +7,7 @@ message and the bridge refuses to start. Unknown keys and wrong types are reject
 limits and timeouts can only be lowered, and policy lists can only be extended.
 """
 
+import errno
 import os
 import re
 import stat
@@ -203,7 +204,7 @@ def _read_file(dir_fd: int, target: Path, uid: int) -> str:
         raise ConfigError(msg) from exc
     except OSError as exc:
         # O_NOFOLLOW on a symlink fails with ELOOP.
-        reason = "is a symlink" if exc.errno == _ELOOP else f"cannot be opened: {exc.strerror}"
+        reason = "is a symlink" if exc.errno == errno.ELOOP else f"cannot be opened: {exc.strerror}"
         msg = f"config file {target} {reason}"
         raise ConfigError(msg) from exc
     try:
@@ -231,9 +232,6 @@ def _read_file(dir_fd: int, target: Path, uid: int) -> str:
     except UnicodeDecodeError as exc:
         msg = f"config file {target} is not valid UTF-8"
         raise ConfigError(msg) from exc
-
-
-_ELOOP = 40
 
 
 # --- schema helpers ------------------------------------------------------------------------
