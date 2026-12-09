@@ -8,11 +8,16 @@ Ids: ``m1`` is the primary monitor (the first one by position when the server ma
 then ``m2``, ``m3``, ... ordered by ``x`` and then ``y``.
 """
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Self
 
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.x11.connection import Geometry, MonitorInfo, XConnection
+
+DEFAULT_REFRESH_S: Final = 1.0
+"""Fallback re-read interval for layout changes that send no RandR event."""
 
 OFF_SCREEN: Final = "OFF_SCREEN"
 """Sentinel returned by ``classify``/``monitor_of_rect`` for a point on no monitor.
@@ -99,13 +104,30 @@ class MonitorLayout:
 
 
 class MonitorWatcher:
-    """Keeps a ``MonitorLayout`` current by polling RandR change events."""
+    """Keeps a ``MonitorLayout`` current.
 
-    def __init__(self, conn: XConnection) -> None:
+    RandR change events trigger an immediate re-read. Not every layout change produces an event
+    (on Xvfb, ``xrandr --setmonitor`` sends none), so the layout is also re-read when
+    ``refresh_s`` has passed since the last read. ``poll`` reports only real layout changes.
+    """
+
+    def __init__(
+        self,
+        conn: XConnection,
+        *,
+        refresh_s: float = DEFAULT_REFRESH_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if refresh_s <= 0:
+            msg = "refresh_s must be positive"
+            raise ValueError(msg)
         self._conn = conn
+        self._refresh_s = refresh_s
+        self._clock = clock
         # Subscribe before the first read so a change in between is not missed.
         conn.select_monitor_events()
         self._layout = MonitorLayout.read(conn)
+        self._last_read = clock()
 
     @property
     def layout(self) -> MonitorLayout:
@@ -113,11 +135,17 @@ class MonitorWatcher:
         return self._layout
 
     def poll(self) -> bool:
-        """Re-read the layout if a RandR change arrived; never blocks.
+        """Re-read the layout on a RandR event or when the refresh interval passed; never blocks.
 
-        Returns ``True`` when a refresh happened (several queued events cause one read).
+        Returns ``True`` only when the layout actually changed (queued events cause one read).
         """
-        if not self._conn.poll_monitor_change():
+        event = self._conn.poll_monitor_change()
+        now = self._clock()
+        if not event and now - self._last_read < self._refresh_s:
             return False
-        self._layout = MonitorLayout.read(self._conn)
+        layout = MonitorLayout.read(self._conn)
+        self._last_read = now
+        if layout == self._layout:
+            return False
+        self._layout = layout
         return True

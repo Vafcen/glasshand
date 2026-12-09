@@ -36,7 +36,8 @@ def test_layout_from_server_is_the_users(conn: XConnection) -> None:
 
 
 def test_watcher_sees_layout_change_within_200ms(x_display: str, conn: XConnection) -> None:
-    watcher = MonitorWatcher(conn)
+    # --setmonitor sends no RandR event on Xvfb, so this exercises the periodic re-read.
+    watcher = MonitorWatcher(conn, refresh_s=0.05)
     assert len(watcher.layout.monitors) == 2
     try:
         # Only the display named by x_display is ever passed to xrandr.
@@ -47,7 +48,7 @@ def test_watcher_sees_layout_change_within_200ms(x_display: str, conn: XConnecti
         )
         deadline = time.monotonic() + WATCH_BUDGET_S
         while not watcher.poll():
-            assert time.monotonic() < deadline, "no change event within 200 ms"
+            assert time.monotonic() < deadline, "layout change not seen within 200 ms"
             time.sleep(0.005)
         assert EXTRA in {m.name for m in watcher.layout.monitors}
     finally:

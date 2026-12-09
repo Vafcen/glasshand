@@ -222,9 +222,9 @@ def test_poll_only_reports_randr_events_and_drains_queue() -> None:
     assert fake.queue == []
 
 
-def test_watcher_refreshes_on_event_only() -> None:
+def test_watcher_refreshes_on_event_before_interval() -> None:
     fake = FakeDisplay()
-    watcher = MonitorWatcher(connect(fake))
+    watcher = MonitorWatcher(connect(fake), refresh_s=1.0, clock=lambda: 0.0)
     assert [m.id for m in watcher.layout.monitors] == ["m1", "m2"]
     assert watcher.poll() is False
 
@@ -241,3 +241,24 @@ def test_watcher_refreshes_on_event_only() -> None:
     assert fake.reads == reads_before + 1  # coalesced into one read
     assert [m.id for m in watcher.layout.monitors] == ["m1"]
     assert watcher.layout.classify(400, 1500) == OFF_SCREEN
+
+
+def test_watcher_refreshes_periodically_without_events() -> None:
+    fake = FakeDisplay()
+    now = [0.0]
+    watcher = MonitorWatcher(connect(fake), refresh_s=1.0, clock=lambda: now[0])
+    fake.reply = [fake._raw("DP-0", 1, (0, 0, 2560, 1440))]
+    now[0] = 0.5
+    assert watcher.poll() is False  # interval not reached, no event
+    now[0] = 1.0
+    assert watcher.poll() is True  # periodic re-read sees the change
+    assert [m.id for m in watcher.layout.monitors] == ["m1"]
+    now[0] = 2.5
+    reads = fake.reads
+    assert watcher.poll() is False  # re-read, but nothing changed
+    assert fake.reads == reads + 1
+
+
+def test_watcher_rejects_non_positive_interval() -> None:
+    with pytest.raises(ValueError, match="refresh_s"):
+        MonitorWatcher(connect(FakeDisplay()), refresh_s=0)
