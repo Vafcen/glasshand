@@ -77,11 +77,11 @@ Each test ends by asserting no keys/buttons down (XQueryKeymap) within the state
 | O2 | Full integration suite under `dbus-monitor` in the isolated session | no `ca.desrt.dconf.Writer` calls; no `Set` on `org.a11y.Status` for `ScreenReaderEnabled` and none for `IsEnabled` |
 | O3 | Snapshot `gsettings list-recursively` for `org.gnome.desktop.a11y*` and `org.gnome.desktop.interface` before/after the suite | identical |
 | O4 | Process list during and after the suite | no `orca` process |
-| O5 | Tripwire: test flips `ScreenReaderEnabled` externally | bridge stops AT-SPI traffic, logs `security`, does not revert |
+| O5 | Tripwire: test flips `ScreenReaderEnabled` externally (private nested session) | bridge stops AT-SPI traffic, logs `security`, does not revert |
 | O5b | Unit: session connection drop or failed 5 s re-read | latch `a11y: off (tripwire lost)`, `security` event, calls refused without sending |
 | O6 | Startup with AT-SPI bus missing | bridge starts, `A11Y_UNAVAILABLE` for a11y features, no attempt to start anything |
 
-O5 cannot avoid a `Properties.Set` of `ScreenReaderEnabled` by the *test*, so the O2 guard has one narrow allowance, `FlipAllowance` in `tests/a11y_guard.py`, used only by the O5 test: it excuses a `Set` of `org.a11y.Status` `ScreenReaderEnabled` (a boolean; never `IsEnabled`) sent to `org.a11y.Bus` by the unique bus name of the connection the test registered (never the bridge's), and `ca.desrt.dconf.Writer` calls inside that test's flip window (the launcher persists the setting). Everything else stays forbidden, and O3 still requires the settings to be identical after the suite, so the test restores the value.
+O5 must change `ScreenReaderEnabled` from outside the bridge, and `at-spi-bus-launcher` also turns `toolkit-accessibility` on when it is set. So O5 never runs on the job's session: the test starts its own nested, throw-away session (a private `dbus-daemon` with a minimal config, an `at-spi-bus-launcher` on it, `GSETTINGS_BACKEND=memory`, fresh XDG directories, no `DISPLAY`), runs the bridge against it and flips the property there; both daemons are killed by PID in `finally`. The O2-O4 guards watch only the main session and have **no exceptions**: any `Set` on `org.a11y.Status` or dconf write there fails the suite.
 
 ## 5. Coverage
 

@@ -7,7 +7,6 @@ real data live in ``tests/conftest.py``.
 
 import difflib
 import re
-import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -65,70 +64,6 @@ def scan_source_tree(root: Path) -> list[str]:
 
 
 _SET_MEMBER = re.compile(r"\bmember=Set\b")
-_SENDER = re.compile(r"\bsender=(\S+)")
-_DESTINATION = re.compile(r"\bdestination=(\S+)")
-_TIME = re.compile(r"\btime=([0-9.]+)")
-_BOOLEAN_VARIANT = re.compile(r"variant\s+boolean (?:true|false)")
-
-_DCONF_GRACE_BEFORE_S = 0.5
-_DCONF_GRACE_AFTER_S = 2.0
-
-
-class FlipAllowance:
-    """The one narrow exception to O2: the O5 test flips ``ScreenReaderEnabled`` itself.
-
-    O5 must change the property from *outside* the bridge, so the guard would flag the test's own
-    ``Properties.Set``. This object is the only way to excuse it, and it excuses exactly:
-
-    * a ``Properties.Set`` of ``org.a11y.Status`` / ``ScreenReaderEnabled`` (a boolean, never
-      ``IsEnabled``) sent to ``org.a11y.Bus`` by a connection the test registered with
-      ``begin`` (a D-Bus unique name, so the bridge, which has another one, is never covered);
-    * ``ca.desrt.dconf.Writer`` calls timestamped inside the ``begin``..``end`` window (plus a
-      short grace), because ``at-spi-bus-launcher`` persists that setting. O3 still demands that
-      the settings are identical after the suite, so the test must put the value back.
-
-    Everything else stays forbidden. The bridge never uses this object.
-    """
-
-    def __init__(self) -> None:
-        self._senders: set[str] = set()
-        self._windows: list[list[float]] = []
-
-    def begin(self, unique_name: str) -> None:
-        """The test is about to send its own ``Set`` from the connection ``unique_name``."""
-        self._senders.add(unique_name)
-        self._windows.append([time.time() - _DCONF_GRACE_BEFORE_S, float("inf")])
-
-    def end(self) -> None:
-        """The test restored the value; the dconf window closes shortly after now."""
-        closing = time.time() + _DCONF_GRACE_AFTER_S
-        for window in self._windows:
-            window[1] = min(window[1], closing)
-
-    def permits_set(self, header: str, body: list[str]) -> bool:
-        """Whether this ``Properties.Set`` is the test's own ``ScreenReaderEnabled`` flip."""
-        sender = _SENDER.search(header)
-        destination = _DESTINATION.search(header)
-        return (
-            sender is not None
-            and sender.group(1) in self._senders
-            and destination is not None
-            and destination.group(1) == "org.a11y.Bus"
-            and body[:2] == [f'string "{A11Y_STATUS_INTERFACE}"', 'string "ScreenReaderEnabled"']
-            and len(body) > 2
-            and _BOOLEAN_VARIANT.fullmatch(body[2]) is not None
-        )
-
-    def permits_dconf_write(self, header: str) -> bool:
-        """Whether this ``dconf`` Writer call falls inside a flip window."""
-        stamp = _TIME.search(header)
-        if stamp is None:
-            return False
-        when = float(stamp.group(1))
-        return any(start <= when <= end for start, end in self._windows)
-
-
-FLIP_ALLOWANCE = FlipAllowance()
 
 
 def _messages(output: str) -> Iterator[tuple[str, list[str]]]:
@@ -148,13 +83,11 @@ def _messages(output: str) -> Iterator[tuple[str, list[str]]]:
         yield header, body
 
 
-def find_forbidden_dbus_calls(output: str, allowance: FlipAllowance | None = None) -> list[str]:
+def find_forbidden_dbus_calls(output: str) -> list[str]:
     """Return the headers of forbidden calls in ``dbus-monitor`` output (O2).
 
     Forbidden: any call on ``ca.desrt.dconf.Writer``, and any ``Properties.Set`` whose first
-    argument (the interface name) is ``org.a11y.Status``, whatever the property. ``allowance``
-    excuses only what ``FlipAllowance`` documents (the O5 test's own flip); ``None``
-    excuses nothing.
+    argument (the interface name) is ``org.a11y.Status``, whatever the property.
     """
     found: list[str] = []
     for header, body in _messages(output):
@@ -166,11 +99,6 @@ def find_forbidden_dbus_calls(output: str, allowance: FlipAllowance | None = Non
             and _SET_MEMBER.search(header) is not None
             and body[:1] == [f'string "{A11Y_STATUS_INTERFACE}"']
         )
-        if allowance is not None and (
-            (is_a11y_set and allowance.permits_set(header, body))
-            or (is_dconf_write and allowance.permits_dconf_write(header))
-        ):
-            continue
         if is_dconf_write or is_a11y_set:
             found.append(header)
     return found

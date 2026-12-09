@@ -20,7 +20,6 @@ import pytest
 
 from tests.a11y_guard import (
     DBUS_MONITOR_MATCH_RULES,
-    FLIP_ALLOWANCE,
     INTERFACE_SCHEMA,
     a11y_schemas,
     diff_snapshots,
@@ -127,10 +126,7 @@ def a11y_session_guard() -> Iterator[None]:
     problems: list[str] = []
     if died:
         problems.append("O2: dbus-monitor died during the session, so it proved nothing")
-    problems += [
-        f"O2: forbidden D-Bus call: {call}"
-        for call in find_forbidden_dbus_calls(output, FLIP_ALLOWANCE)
-    ]
+    problems += [f"O2: forbidden D-Bus call: {call}" for call in find_forbidden_dbus_calls(output)]
     problems += [f"O3: {line}" for line in diff_snapshots(before, after)]
     problems += [f"O4: orca process seen (pid {pid})" for pid in sorted(sampler.sightings)]
     if problems:
