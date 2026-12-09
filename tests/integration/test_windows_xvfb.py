@@ -101,9 +101,11 @@ def test_windows_listed_with_class_pid_exe_and_geometry(
         assert snap.info.exe == exe
         assert (snap.geometry.width, snap.geometry.height) == (300, 200)
         assert snap.monitor == "m1"
-    # Client origin in root coordinates: requested position plus the WM's decorations.
-    assert abs(alpha.geometry.x - 100) < 40
-    assert abs(beta.geometry.x - 500) < 40
+    # The window manager chooses the placement (openbox ignores the requested position), so
+    # compare with the client origin in root coordinates as the X server itself reports it.
+    for window, xid in test_windows:
+        origin = window.translate_coords(window.query_tree().root, 0, 0)
+        assert (found[xid].geometry.x, found[xid].geometry.y) == (-origin.x, -origin.y)
     assert conn.window_title(alpha.xid) == "title alpha"
 
 
