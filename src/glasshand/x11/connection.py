@@ -32,7 +32,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Self
 
-from Xlib import X, Xatom, protocol
+from Xlib import XK, X, Xatom, protocol
 from Xlib import display as xdisplay
 from Xlib import error as xerror
 from Xlib.ext import randr, res
@@ -52,6 +52,30 @@ _KEYMAP_BYTES = 32
 _XRES_MIN_VERSION = (1, 2)  # XResQueryClientIds appeared in X-Resource 1.2.
 _ACTIVE_WINDOW_SOURCE_PAGER = 2  # EWMH source indication: a pager/tool, not an application.
 _ROOT_DESTINATION_MASK = X.SubstructureRedirectMask | X.SubstructureNotifyMask
+
+MASK_SHIFT = int(X.ShiftMask)
+MASK_LOCK = int(X.LockMask)  # CapsLock
+MASK_CONTROL = int(X.ControlMask)
+MASK_MOD1 = int(X.Mod1Mask)  # usually Alt
+MASK_MOD2 = int(X.Mod2Mask)  # usually NumLock
+MASK_MOD4 = int(X.Mod4Mask)  # usually Super
+MASK_MOD5 = int(X.Mod5Mask)  # usually ISO_Level3_Shift (AltGr)
+MODIFIER_BITS = 0xFF
+"""The eight modifier bits of an event ``state`` (the rest are buttons and the keyboard group)."""
+
+
+def keysym_for_name(name: str) -> int:
+    """Return the keysym for a key name such as ``"pause"`` or ``"Page_Up"``; 0 if unknown.
+
+    Names are matched case-insensitively by trying the usual spellings (as written, capitalised,
+    capitalised per ``_`` part, upper case).
+    """
+    spellings = (name, name.capitalize(), "_".join(p.capitalize() for p in name.split("_")))
+    for spelling in (*spellings, name.upper()):
+        keysym = int(XK.string_to_keysym(spelling))
+        if keysym:
+            return keysym
+    return 0
 
 
 class XConnectionError(Exception):
@@ -117,6 +141,14 @@ class PointerState:
             for button in range(1, _MAX_BUTTON + 1)
             if self.mask & (1 << (_BUTTON_MASK_SHIFT + button - 1))
         )
+
+
+@dataclass(frozen=True, slots=True)
+class KeyPressEvent:
+    """A ``KeyPress`` delivered to this connection (``state`` is the raw modifier mask)."""
+
+    keycode: int
+    state: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +294,46 @@ class XConnection:
                 width=int(reply.width),
                 height=int(reply.height),
             )
+
+    # -- key grabs (emergency hotkey) --------------------------------------------------
+
+    def grab_key(self, keycode: int, modifiers: int) -> bool:
+        """Passively grab ``keycode`` + exactly ``modifiers`` on the root window.
+
+        Uses ``GrabModeAsync`` for both devices. The server's answer is awaited (sync plus a
+        catching error handler), so the result is final when the call returns: ``False`` means
+        the server refused (typically ``BadAccess``: another client holds the grab).
+        """
+        if not self._min_keycode <= keycode <= self._max_keycode:
+            msg = f"keycode {keycode} outside {self._min_keycode}..{self._max_keycode}"
+            raise ValueError(msg)
+        catcher = xerror.CatchError(xerror.XError)
+        with self._budget():
+            self._root.grab_key(
+                keycode, modifiers, True, X.GrabModeAsync, X.GrabModeAsync, onerror=catcher
+            )
+            self._display.sync()
+        return catcher.get_error() is None
+
+    def ungrab_key(self, keycode: int, modifiers: int) -> None:
+        """Release a grab made by this connection; harmless if there is none."""
+        with self._budget():
+            self._root.ungrab_key(keycode, modifiers)
+            self._display.sync()
+
+    def drain_key_presses(self) -> tuple[KeyPressEvent, ...]:
+        """Take every pending event without blocking; return the ``KeyPress`` ones."""
+        presses: list[KeyPressEvent] = []
+        with self._budget():
+            for _ in range(int(self._display.pending_events())):
+                event = self._display.next_event()
+                if int(event.type) == X.KeyPress:
+                    presses.append(KeyPressEvent(keycode=int(event.detail), state=int(event.state)))
+        return tuple(presses)
+
+    def fileno(self) -> int:
+        """File descriptor of the X socket, for ``select``."""
+        return int(self._display.fileno())
 
     # -- RandR monitors --------------------------------------------------------------
 
