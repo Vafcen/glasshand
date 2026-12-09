@@ -27,13 +27,12 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from glasshand.a11y.bus import AppRef
+from glasshand.a11y.ids import ObjectRef
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.x11.windows import WindowSnapshot
 
 _LOG = logging.getLogger(__name__)
 
-ObjectRef = tuple[str, str]
-"""An accessible object: (bus name, object path)."""
 
 DEFAULT_MAX_NODES = 2000
 DEFAULT_VIEW_TIMEOUT_S = 5.0
