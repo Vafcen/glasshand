@@ -2,7 +2,8 @@
 # Run the integration and regression tests in an isolated environment (QUALITY.md section 2).
 #
 # Usage: scripts/ci-integration.sh [extra pytest args]
-# Needs: sudo, xvfb, openbox, dbus, at-spi2-core, x11-utils, x11-xserver-utils, x11-xkb-utils, uv, and an
+# Needs: sudo, xvfb, openbox, dbus, dbus-bin, at-spi2-core, gsettings-desktop-schemas, libglib2.0-bin,
+# dconf-gsettings-backend, coreutils (stdbuf), x11-utils, x11-xserver-utils, x11-xkb-utils, uv, and an
 # already synced project environment (the run itself has no network).
 #
 # The script re-executes itself in stages:

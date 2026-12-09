@@ -93,7 +93,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb openbox dbus dbus-bin dbus-daemon at-spi2-core x11-utils x11-xserver-utils x11-xkb-utils
+            xvfb openbox dbus dbus-bin dbus-daemon at-spi2-core \
+            gsettings-desktop-schemas libglib2.0-bin dconf-gsettings-backend dconf-service x11-utils x11-xserver-utils x11-xkb-utils
       # The script runs everything inside `sudo unshare -n` (no network interfaces) and drops
       # back to the runner user for pytest. Coverage is off here: this job runs only a few
       # tests, so the 85 % gate would always fail; the unit job enforces it (pyproject.toml).
