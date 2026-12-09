@@ -16,7 +16,7 @@ Unit tests use fakes behind the `x11/connection.py` and `a11y/bus.py` facades, s
 ## 2. Integration environment
 
 Every integration test session starts:
-1. `Xvfb :99 -screen 0 2560x2520x24 -nolisten tcp`, then `xrandr --setmonitor` defines the user's layout (DP-0 2560x1440+0+0 primary, DP-3 1920x1080+315+1440), so multi-monitor mapping and dead zones are tested on every run. A second configuration with one 1280x800 monitor covers the simple case.
+1. `Xvfb :99 -screen 0 2560x2520x24 -nolisten tcp -noreset` (without `-noreset` the server resets when its last client disconnects and loses the monitors), then `xrandr --setmonitor` defines the user's layout (DP-0 2560x1440+0+0 primary, DP-3 1920x1080+315+1440), so multi-monitor mapping and dead zones are tested on every run. A second configuration with one 1280x800 monitor covers the simple case.
 2. A fresh session bus: `dbus-run-session` (never the developer's own bus).
 3. `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` pointing to temp dirs (own dconf database, own stop file, own audit log).
 4. `at-spi-bus-launcher` for that session (from `at-spi2-core`).

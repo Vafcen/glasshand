@@ -72,13 +72,18 @@ inner)
 
     export DISPLAY="$TEST_DISPLAY"
 
-    Xvfb "$TEST_DISPLAY" -screen 0 2560x2520x24 -nolisten tcp &
+    # -noreset: without it Xvfb resets whenever its last client disconnects, which wipes the
+    # RandR monitors set below (each xrandr call is a short-lived client).
+    Xvfb "$TEST_DISPLAY" -screen 0 2560x2520x24 -nolisten tcp -noreset &
     pids+=("$!")
     wait_for "Xvfb" xrandr --query
 
     # The user's two-monitor layout (name prefixed with * marks the primary monitor).
-    xrandr --setmonitor "*DP-0" 2560/597x1440/336+0+0 none
+    # DP-0 takes Xvfb's only output ("screen"); otherwise the server keeps an automatic
+    # full-root monitor for that output next to the two user-defined ones.
+    xrandr --setmonitor "*DP-0" 2560/597x1440/336+0+0 screen
     xrandr --setmonitor DP-3 1920/444x1080/249+315+1440 none
+    xrandr --listmonitors
 
     openbox &
     pids+=("$!")
