@@ -68,6 +68,8 @@ ban-relative-imports = "all"
     "PLR2004", # magic values are normal in test expectations
     "TID251",  # tests may use socket.socket to prove the no-network guard works
 ]
+# GTK test apps build a whole widget tree in one function (they run on the system Python).
+"tests/apps/*_gtk[34].py" = ["PLR0915"]
 
 # ---------------------------------------------------------------------------
 # Mypy: strict over src and tests (QUALITY.md §3)
@@ -82,6 +84,11 @@ explicit_package_bases = true
 [[tool.mypy.overrides]]
 module = "glasshand.x11.connection"
 disallow_untyped_calls = false
+
+# PyGObject has no stubs; only the GTK test apps (system Python, never the bridge) import it.
+[[tool.mypy.overrides]]
+module = ["gi", "gi.*"]
+ignore_missing_imports = true
 
 # python-xlib ships no type information; integration tests use it directly.
 [[tool.mypy.overrides]]
