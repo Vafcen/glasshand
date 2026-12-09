@@ -77,6 +77,28 @@ jobs:
       # Coverage thresholds are set in pyproject.toml ([tool.pytest.ini_options]).
       - run: uv run pytest -m "not integration"
 
+  integration:
+    name: integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Install the X11, D-Bus and AT-SPI stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox dbus dbus-bin dbus-daemon at-spi2-core x11-utils x11-xserver-utils
+      # The script runs everything inside `sudo unshare -n` (no network interfaces) and drops
+      # back to the runner user for pytest. Coverage is off here: this job runs only a few
+      # tests, so the 85 % gate would always fail; the unit job enforces it (pyproject.toml).
+      - run: scripts/ci-integration.sh
+
   semgrep:
     name: semgrep
     runs-on: ubuntu-24.04

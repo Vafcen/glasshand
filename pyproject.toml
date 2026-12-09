@@ -80,12 +80,18 @@ explicit_package_bases = true
 module = "glasshand.x11.connection"
 disallow_untyped_calls = false
 
+# python-xlib ships no type information; integration tests use it directly.
+[[tool.mypy.overrides]]
+module = ["Xlib", "Xlib.*"]
+ignore_missing_imports = true
+
 # ---------------------------------------------------------------------------
 # Pytest and coverage (QUALITY.md §5)
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# "." lets tests import the shared helpers in the tests package.
+pythonpath = ["src", "."]
 addopts = [
     "--strict-markers",
     "--strict-config",
