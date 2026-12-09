@@ -33,8 +33,10 @@ blocks release every key.
 
 import asyncio
 import base64
+import contextlib
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,7 +47,11 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
+from glasshand.a11y import view as a11y_view
+from glasshand.a11y.element import Extents
+from glasshand.a11y.ids import ElementIds, ObjectRef
 from glasshand.a11y.sensitive import Classifier
+from glasshand.a11y.tree import A11yTree
 from glasshand.config import AppConfig, Config
 from glasshand.config import Limits as ConfigLimits
 from glasshand.errors import ErrorCode, GlasshandError, format_error
@@ -86,7 +92,12 @@ STOPPED_MESSAGE: Final = "emergency stop active; remove the stop file and restar
 USER_ACTIVE_MESSAGE: Final = "user input in the last 3 s; retry later"
 
 _BUTTONS: Final = {"left": 1, "middle": 2, "right": 3}
-_RETURN_MODES: Final = ("changes", "none", "screenshot")
+_RETURN_MODES: Final = ("changes", "none", "view", "screenshot")
+_ELEMENT_ID_RE: Final = re.compile(r"e[1-9][0-9]{0,6}")
+_A11Y_DOWN: Final = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
+"""Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
+MAX_OFFSET: Final = 1_000_000
+MAX_UNTIL_CHARS: Final = 100
 _POLICY_CODES: Final = frozenset(
     {
         ErrorCode.APP_NOT_ALLOWED,
@@ -187,6 +198,13 @@ class A11yHealth(Protocol):
     def status_text(self) -> str: ...
 
 
+TreeReader = Callable[[WindowSnapshot, str | None], Awaitable[A11yTree]]
+"""Reads the accessibility tree of a window (and its title, a tie-breaker); bounded by the
+view timeout. Raises ``A11Y_UNAVAILABLE`` / ``TIMEOUT`` when AT-SPI cannot answer."""
+ExtentsReader = Callable[[ObjectRef], Awaitable[Extents | None]]
+"""Re-reads the root-coordinate extents of one element (``None``: not showing)."""
+
+
 @dataclass(frozen=True, slots=True)
 class Services:
     """Everything the tools act through."""
@@ -213,6 +231,10 @@ class Services:
     classify_focus: Classifier | None = None
     """Classifies the focused element of a window (phase 3); ``None``, or a ``None`` verdict,
     means AT-SPI is unavailable and only ``type_without_a11y`` apps may be typed into."""
+    read_tree: TreeReader | None = None
+    """Feeds ``view`` and ``return: "view"``; ``None`` gives the no-AT-SPI fallback text."""
+    read_extents: ExtentsReader | None = None
+    """Resolves element-id targets of ``act`` to a point; ``None`` refuses them."""
 
 
 def app_for_window(config: Config, window: WindowSnapshot) -> AppConfig | None:
@@ -270,21 +292,31 @@ def _opt_str(args: Mapping[str, Any], key: str) -> str | None:
     return value
 
 
-def _point(value: object, where: str) -> tuple[int, int]:
+type PointerTarget = tuple[int, int] | str
+"""A pointer target: root-or-screenshot-space ``(x, y)``, or an element id ``e<n>``."""
+
+
+def _element_id(value: object, where: str) -> str:
+    if not isinstance(value, str) or _ELEMENT_ID_RE.fullmatch(value) is None:
+        raise _invalid(f"{where} must be an element id such as e12")
+    return value
+
+
+def _point(value: object, where: str) -> PointerTarget:
     if isinstance(value, str):
-        raise _invalid(f"{where}: element ids need the view tool (phase 3); use [x, y]")
+        return _element_id(value, where)
     if (
         not isinstance(value, list)
         or len(value) != 2  # noqa: PLR2004 - [x, y]
         or not all(_is_int(v) for v in value)
     ):
-        raise _invalid(f"{where} must be [x, y] with integers")
+        raise _invalid(f"{where} must be [x, y] with integers or an element id")
     return int(value[0]), int(value[1])
 
 
 @dataclass(frozen=True, slots=True)
 class ClickStep:
-    point: tuple[int, int]
+    point: PointerTarget
     space: str | None
     button: int
     count: int
@@ -293,6 +325,7 @@ class ClickStep:
 @dataclass(frozen=True, slots=True)
 class TypeStep:
     text: str
+    into: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +335,7 @@ class KeyStep:
 
 @dataclass(frozen=True, slots=True)
 class ScrollStep:
-    point: tuple[int, int]
+    point: PointerTarget
     space: str | None
     direction: str
     amount: int
@@ -310,8 +343,8 @@ class ScrollStep:
 
 @dataclass(frozen=True, slots=True)
 class DragStep:
-    start: tuple[int, int]
-    end: tuple[int, int]
+    start: PointerTarget
+    end: PointerTarget
     space: str | None
 
 
@@ -322,7 +355,9 @@ class FocusStep:
 
 @dataclass(frozen=True, slots=True)
 class WaitStep:
-    ms: int
+    ms: int = 0
+    until: str | None = None
+    timeout_ms: int | None = None
 
 
 Step = ClickStep | TypeStep | KeyStep | ScrollStep | DragStep | FocusStep | WaitStep
@@ -339,7 +374,7 @@ _STEP_TYPES: Final[dict[type, StepType]] = {
 _ACTIONS: Final = frozenset(step.value for step in StepType)
 _EXTRAS: Final[dict[str, frozenset[str]]] = {
     "click": frozenset({"in", "button", "count"}),
-    "type": frozenset(),
+    "type": frozenset({"into"}),
     "key": frozenset(),
     "scroll": frozenset({"in", "at", "amount"}),
     "drag": frozenset({"in"}),
@@ -356,10 +391,11 @@ def _parse_click(raw: Mapping[str, Any], value: object, space: str | None) -> St
     return ClickStep(_point(value, "click"), space, _BUTTONS[button], count)
 
 
-def _parse_type(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
+def _parse_type(raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
     if not isinstance(value, str) or not 1 <= len(value) <= MAX_TYPE_CHARS:
         raise _invalid(f"type takes a string of 1..{MAX_TYPE_CHARS} characters")
-    return TypeStep(value)
+    into = _element_id(raw["into"], "into") if "into" in raw else None
+    return TypeStep(value, into)
 
 
 def _parse_key(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
@@ -391,7 +427,12 @@ def _parse_focus(_raw: Mapping[str, Any], value: object, _space: str | None) -> 
 
 def _parse_wait(_raw: Mapping[str, Any], value: object, _space: str | None) -> Step:
     if isinstance(value, dict):
-        raise _invalid("wait until an element needs phase 3; use milliseconds")
+        _only(value, frozenset({"until", "timeout"}), "wait")
+        until = value.get("until")
+        if not isinstance(until, str) or not 1 <= len(until) <= MAX_UNTIL_CHARS:
+            raise _invalid("wait.until takes an element id or a query")
+        timeout = _int(value.get("timeout", MAX_WAIT_MS), "wait.timeout", 0, MAX_WAIT_MS)
+        return WaitStep(until=until, timeout_ms=timeout)
     return WaitStep(_int(value, "wait", 0, MAX_WAIT_MS))
 
 
@@ -406,6 +447,14 @@ _PARSERS: Final[dict[str, Callable[[Mapping[str, Any], object, str | None], Step
 }
 
 
+def require_supported(step: Step) -> None:
+    """Refuse the parsed forms whose behaviour belongs to later tasks (``INVALID_ARGS``)."""
+    if isinstance(step, TypeStep) and step.into is not None:
+        raise _invalid("'into' is not supported yet; click the element, then type")
+    if isinstance(step, WaitStep) and step.until is not None:
+        raise _invalid("wait until an element is not supported yet; wait milliseconds")
+
+
 def parse_step(raw: object) -> Step:
     """Validate one ``act`` step strictly (exactly one action key, no unknown keys)."""
     if not isinstance(raw, dict):
@@ -414,8 +463,6 @@ def parse_step(raw: object) -> Step:
     if len(actions) != 1:
         raise _invalid(f"a step needs exactly one of {', '.join(sorted(_ACTIONS))}")
     (action,) = actions
-    if "into" in raw:
-        raise _invalid("'into' needs element ids (phase 3)")
     _only(raw, _EXTRAS[action] | {action}, f"{action} step")
     return _PARSERS[action](raw, raw[action], _opt_str(raw, "in"))
 
@@ -467,7 +514,9 @@ class App:
             "screenshot": self._screenshot,
             "act": self._act,
             "launch": self._launch,
+            "view": self._view,
         }
+        self._ids = ElementIds()
 
     # -- MCP surface -------------------------------------------------------------------
 
@@ -559,15 +608,19 @@ class App:
         show_all = args.get("all", False)
         if not isinstance(show_all, bool):
             raise _invalid("all must be a boolean")
+        lines = self._window_lines(show_all=show_all)
+        if not lines:
+            return _text("no allowed windows" if not show_all else "no windows")
+        return _text("\n".join(lines))
+
+    def _window_lines(self, *, show_all: bool) -> list[str]:
         lines: list[str] = []
         for window in sorted(self._s.desktop.windows(), key=lambda w: (len(w.id), w.id)):
             if self._allowed(window):
                 lines.append(self._window_line(window))
             elif show_all:
                 lines.append(f"{window.id}{'*' if window.active else ''} [not allowed]")
-        if not lines:
-            return _text("no allowed windows" if not show_all else "no windows")
-        return _text("\n".join(lines))
+        return lines
 
     def _window_line(self, window: WindowSnapshot) -> str:
         """``w2* gedit "notes.txt - gedit" m1 200,120 900x700`` (allowed windows only)."""
@@ -610,6 +663,79 @@ class App:
             gray=gray,
         )
         return [_image(shot), types.TextContent(text=shot.meta.summary)]
+
+    # -- view --------------------------------------------------------------------------
+
+    async def _view(self, args: Mapping[str, Any]) -> list[Any]:
+        _only(args, frozenset({"window", "root", "max_nodes", "query", "offset"}), "view")
+        window_id, query = _opt_str(args, "window"), _opt_str(args, "query")
+        root = _opt_str(args, "root")
+        if root is not None:
+            _element_id(root, "root")
+        max_nodes = _int(
+            args.get("max_nodes", a11y_view.DEFAULT_MAX_NODES),
+            "max_nodes",
+            1,
+            a11y_view.MAX_NODES_LIMIT,
+        )
+        offset = _int(args.get("offset", 0), "offset", 0, MAX_OFFSET)
+        self._check_stopped()
+        await self._check_unlocked()
+        self._s.limiter.acquire(LimitKind.VIEW)
+        text = await self._render_view(window_id, root, max_nodes, query, offset)
+        return _text(text)
+
+    async def _render_view(
+        self,
+        window_id: str | None,
+        root: str | None,
+        max_nodes: int,
+        query: str | None,
+        offset: int,
+    ) -> str:
+        """The view of an allowed, non-sensitive window; the fallback text without AT-SPI.
+
+        The tree of any other window is never read.
+        """
+        window = self._view_window(window_id)
+        title = self._s.desktop.title(window) or ""
+        read = self._s.read_tree
+        if read is not None:
+            try:
+                tree = await read(window, title or None)
+            except GlasshandError as exc:
+                if exc.code not in _A11Y_DOWN:
+                    raise
+            else:
+                return a11y_view.render(
+                    tree,
+                    self._ids,
+                    max_nodes=max_nodes,
+                    root=root,
+                    query=query,
+                    offset=offset,
+                    window_line=a11y_view.window_header(window.id, _class_of(window), title),
+                )
+        shown = sanitize(title, MAX_TITLE_CHARS)
+        lines = [a11y_view.HEADER, *self._window_lines(show_all=False)]
+        lines.append(f'view {window.id} "{shown}": accessibility unavailable; use screenshot')
+        return "\n".join(lines)
+
+    def _view_window(self, window_id: str | None) -> WindowSnapshot:
+        desktop = self._s.desktop
+        if window_id is None:
+            window = desktop.focused()
+            if window is None:
+                raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, "no window has the focus")
+        else:
+            window = next((w for w in desktop.windows() if w.id == window_id), None)
+            if window is None:
+                raise GlasshandError(ErrorCode.STALE_ID, f"window {window_id} no longer exists")
+        if not self._allowed(window):
+            raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"{window.id} is not allowed")
+        if is_sensitive_window(window.info):
+            raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
+        return window
 
     # -- launch ------------------------------------------------------------------------
 
@@ -663,16 +789,16 @@ class App:
             raise _invalid("steps must be a list")
         check_batch_size(len(raw_steps), self._s.config.limits.steps_per_batch)
         mode = args.get("return", "changes")
-        if mode == "view":
-            raise _invalid("return 'view' needs the view tool (phase 3)")
         if mode not in _RETURN_MODES:
-            raise _invalid("return must be changes, none or screenshot")
+            raise _invalid("return must be changes, none, view or screenshot")
         settle_ms = _int(args.get("settle_ms", DEFAULT_SETTLE_MS), "settle_ms", 0, MAX_SETTLE_MS)
         total = len(raw_steps)
         steps: list[Step] = []
         for index, raw in enumerate(raw_steps):
             try:
-                steps.append(parse_step(raw))
+                step = parse_step(raw)
+                require_supported(step)
+                steps.append(step)
             except GlasshandError as exc:
                 return _text(f"{format_error(exc, step=(index + 1, total))} · done: 0"), exc.code
 
@@ -697,8 +823,20 @@ class App:
             else:
                 content.append(_image(shot))
                 head += f" · {shot.meta.summary}"
+        if mode == "view" and done:
+            head += await self._append_view(content)
         content.insert(0, types.TextContent(text=head))
         return content, (None if error is None else error.code)
+
+    async def _append_view(self, content: list[Any]) -> str:
+        """Add the focused window's view to ``content``; the head note if it cannot be made."""
+        try:
+            self._s.limiter.acquire(LimitKind.VIEW)
+            text = await self._render_view(None, None, a11y_view.DEFAULT_MAX_NODES, None, 0)
+        except GlasshandError as exc:
+            return f" · view: {format_error(exc)}"
+        content.append(types.TextContent(text=text))
+        return ""
 
     def _act_budget(self) -> float:
         return self._s.config.limits.act_timeout_s
@@ -881,9 +1019,10 @@ class _Batch:
 
     async def _policy(self, step: Step, gate: _Gate) -> None:
         if isinstance(step, ClickStep | ScrollStep):
-            gate.points = (self._root(step.point, step.space),)
+            gate.points = (await self._resolve(step.point, step.space, gate),)
         elif isinstance(step, DragStep):
-            gate.points = (self._root(step.start, step.space), self._root(step.end, step.space))
+            start = await self._resolve(step.start, step.space, gate)
+            gate.points = (start, await self._resolve(step.end, step.space, gate))
         if gate.points:
             self._pointer_targets(gate)
         elif isinstance(step, TypeStep):
@@ -898,8 +1037,49 @@ class _Batch:
             gate.window = window
             self._require_allowed(window)
 
-    def _root(self, point: tuple[int, int], space: str | None) -> tuple[int, int]:
-        return self._s.screenshots.to_root(space, point[0], point[1])
+    async def _resolve(
+        self, target: PointerTarget, space: str | None, gate: _Gate
+    ) -> tuple[int, int]:
+        """A target as a root point; the pointer-target checks then run on it unchanged."""
+        if isinstance(target, str):
+            return await self._element_centre(target, gate)
+        return self._s.screenshots.to_root(space, target[0], target[1])
+
+    async def _element_centre(self, eid: str, gate: _Gate) -> tuple[int, int]:
+        """The centre, in root coordinates, of element ``eid`` as it is right now.
+
+        The id is looked up in the allowed windows only (ids are scoped to the window they were
+        last seen in), then the element is asked once for its current extents.
+        """
+        ids = self._app._ids
+        found: tuple[WindowSnapshot, ObjectRef] | None = None
+        for window in self._s.desktop.windows():
+            if not self._app._allowed(window):
+                continue
+            with contextlib.suppress(GlasshandError):  # STALE_ID: the id is of another window
+                found = (window, ids.resolve(eid, window.xid))
+                break
+        if found is None:
+            raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists")
+        window, ref = found
+        read = self._s.read_extents
+        if read is None:
+            raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "element ids need AT-SPI")
+        try:
+            extents = await read(ref)
+        except GlasshandError as exc:
+            if exc.code is not ErrorCode.STALE_ID:
+                raise
+            ids.forget(ref)
+            raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists") from None
+        if extents is None or extents[2] <= 0 or extents[3] <= 0:
+            raise _invalid(f"element {eid} is not visible")
+        x, y, width, height = extents
+        centre = (x + width // 2, y + height // 2)
+        if not _contains(window, *centre):
+            raise _invalid(f"element {eid} is outside {window.id}")
+        gate.window = gate.window or window
+        return centre
 
     def _pointer_targets(self, gate: _Gate) -> None:
         """Every point must be on a monitor and on top of an allowed window."""

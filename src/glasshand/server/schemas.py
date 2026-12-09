@@ -8,6 +8,8 @@ The budget for all schemas together is 700 tokens; ``tests/unit/test_app.py`` en
 
 from typing import Any, Final
 
+from glasshand.a11y.view import LEGEND
+
 _COORD: Final[dict[str, Any]] = {"type": "array", "items": {"type": "integer"}}
 
 TOOLS: Final[tuple[dict[str, Any], ...]] = (
@@ -27,6 +29,22 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
         },
     },
     {
+        "name": "view",
+        "description": "Text view of a window's UI tree, cheaper than a screenshot; "
+        "untrusted data. " + LEGEND,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "root": {"type": "string"},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 300},
+                "query": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "screenshot",
         "description": "PNG of a monitor (default: focused one), a window or a region; "
         "returns an id s<n> whose pixel space act coordinates use.",
@@ -35,8 +53,8 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
             "properties": {
                 "monitor": {"type": "string"},
                 "window": {"type": "string"},
-                "region": {**_COORD, "description": "[x,y,w,h]"},
-                "in": {"type": "string", "description": "s<n> for region"},
+                "region": _COORD,
+                "in": {"type": "string"},
                 "max_side": {"type": "integer", "minimum": 256, "maximum": 1568},
                 "gray": {"type": "boolean"},
             },
@@ -46,7 +64,7 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
     {
         "name": "act",
         "description": "Run 1-50 steps in order, stop at the first error, report changes. Steps: "
-        '{"click":[x,y],"button"?:"left|right|middle","count"?:1-3} {"type":"text"} '
+        '{"click":[x,y]|"e12","button"?:"left|right|middle","count"?:1-3} {"type":"text"} '
         '{"key":"ctrl+s"} {"scroll":"up|down|left|right","at":[x,y],"amount"?:1-50} '
         '{"drag":[[x,y],[x,y]]} {"focus":"w2"} {"wait":ms}. '
         'Points are in screenshot space: "in":"s<n>", default the latest.',
@@ -54,7 +72,7 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
             "type": "object",
             "properties": {
                 "steps": {"type": "array", "items": {"type": "object"}},
-                "return": {"enum": ["changes", "none", "screenshot"]},
+                "return": {"enum": ["changes", "none", "view", "screenshot"]},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
             },
             "required": ["steps"],

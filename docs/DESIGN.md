@@ -115,7 +115,7 @@ x=0                                   x=2560
 
 ## 3. MCP tools
 
-Six tools. Few tools on purpose: every tool schema is sent on every agent turn. Target: all schemas together ≤ 700 tokens. Descriptions are one or two lines.
+Six tools. Few tools on purpose: every tool schema is sent on every agent turn. Target: all schemas together ≤ 800 tokens (700 before `view` and its legend were added; `tests/unit/test_app.py` enforces it). Descriptions are one or two lines.
 
 Token estimates below assume Claude-style counting (~4 chars/token for text; images ≈ width×height/750).
 
@@ -153,7 +153,7 @@ Default view. Params:
 
 Output format in §4. Cost: ~8–12 tokens per node; 80 nodes ≈ 700–900 tokens. A targeted `query` usually returns < 150 tokens.
 
-Phase 2 (no AT-SPI): `view` returns `windows` output plus the focused window title and a note to use `screenshot`.
+Without AT-SPI (bus missing, screen reader tripwire, timeout before the app is identified) `view` returns the untrusted-data header, the `windows` lines, and `view w2 "title": accessibility unavailable; use screenshot`; it never fails for that reason. A non-allowed window is `APP_NOT_ALLOWED` and a sensitive one `PASSWORD_FIELD`; their trees are never read. Ids come from one `ElementIds` owned by the worker, so they are stable across calls.
 
 ### 3.4 `screenshot`
 
@@ -222,10 +222,10 @@ On error the batch stops: `error STEP 2/3 PASSWORD_FIELD: e41 is a password fiel
 
 Params: `app` (name from the allowlist). Starts the allowlisted command (fixed argv from config, no shell, no agent-provided arguments) with the per-app accessibility environment (§7) and returns its `w` id when its window maps (timeout 15 s). Cost: ~20 tokens.
 
-### 3.7 Phase-2 differences (as implemented)
+### 3.7 Differences from the plan (as implemented)
 
-- Five tools: `view` is not registered until phase 3; `status` omits `a11y`; `act` accepts `return` `"changes"`, `"none"` or `"screenshot"` (`"view"` is phase 3).
-- Steps take coordinates only (`[x, y]`, optional `in`); an `e` id, `into`, or `wait.until` is `INVALID_ARGS`. `scroll` needs `at`.
+- Six tools. `status` reports `a11y`. `act` accepts `return` `"changes"`, `"none"`, `"view"` or `"screenshot"`; `"view"` renders the focused window (same rules as the `view` tool, after the settle wait; if it cannot, `· view: error CODE: ...` is added to the first line).
+- `click`, `scroll.at` and `drag` accept an element id `e<n>` as well as `[x, y]`. The id is resolved among the allowed windows (`STALE_ID` if unknown, expired or gone), the element's state and extents are re-read once, and its centre in root coordinates goes through the unchanged pointer-target checks (allowed window, frame, topmost window). An element that is not showing or has no size, or whose centre is outside its window, is `INVALID_ARGS`. An id click is an XTest click at the centre; the Action interface is not used yet. `into` and `wait.until` are parsed but `INVALID_ARGS` (not supported yet). `scroll` needs `at`.
 - A pointer step targets the topmost window under the point (`_NET_CLIENT_LIST_STACKING`); `type` and non-navigation `key` steps need `type_without_a11y = true` for the focused app, else `A11Y_UNAVAILABLE`.
 - The worker learns about emergency stop and user activity by asking the guardian over the journal socket (`STATE` → `STATE <stopped> <active>`, see `guardian/journal.py`) before every step and every typed character. A stop latches `STOPPED` until the bridge restarts.
 

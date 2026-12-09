@@ -9,7 +9,7 @@ It is built never to repeat two historical failures of an earlier tool:
 
 ## Status
 
-Phase 2 is done: guardian + worker processes, the tools `status`, `windows`, `screenshot`, `act` and `launch`, emergency stop, `release` and `stop` commands. Phase 3 (AT-SPI text view, password-field detection) and phase 4 (packaging, real-desktop trial) are pending.
+Phase 2 is done: guardian + worker processes, the tools `status`, `windows`, `screenshot`, `act` and `launch`, emergency stop, `release` and `stop` commands. Phase 3 (AT-SPI text view with the `view` tool, password-field detection) is in progress and phase 4 (packaging, real-desktop trial) are pending.
 
 **Not yet recommended on a real desktop.** Use it only after the manual nested-session checklist in [docs/QUALITY.md](docs/QUALITY.md) section 6 passes.
 
@@ -116,11 +116,12 @@ Other clients (JSON):
 |---|---|---|
 | `status` | monitors, focused window, stop and user-activity flags, startup warnings | `{}` |
 | `windows` | list allowed windows (`all: true` also lists the others, without titles) | `{"all": true}` |
+| `view` | text view of a window's accessibility tree with element ids `e<n>` (`window`, `root`, `max_nodes`, `query`, `offset`); falls back to the window list without AT-SPI | `{"query": "save"}` |
 | `screenshot` | PNG of a monitor, window or region; returns an id `s<n>` whose pixels `act` coordinates use | `{"window": "w2", "max_side": 1024}` |
 | `act` | run 1-50 steps, stop at the first error, report what changed | `{"steps": [{"click": [200, 300]}, {"type": "hello"}, {"key": "ctrl+s"}]}` |
 | `launch` | start an allowlisted app by name, return its window | `{"app": "gedit"}` |
 
-`act` steps: `click` (`button`, `count`), `type`, `key`, `scroll` (`at`, `amount`), `drag`, `focus`, `wait`. Options: `return` (`changes`, `none`, `screenshot`), `settle_ms`. Phase 3 will add the `view` tool and element ids.
+`act` steps: `click` (`button`, `count`), `type`, `key`, `scroll` (`at`, `amount`), `drag`, `focus`, `wait`; `click`, `scroll.at` and `drag` take `[x, y]` or an element id from `view`. Options: `return` (`changes`, `none`, `view`, `screenshot`), `settle_ms`.
 
 `launch` starts the configured argv exactly as written (nothing is added) with a rebuilt environment: only a fixed set of variables plus `DISPLAY` pass through, `NO_AT_BRIDGE` is never passed on, and `GNOME_ACCESSIBILITY=1`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` and `ACCESSIBILITY_ENABLED=1` are set. That makes GTK3 and Qt apps register on the AT-SPI bus without any desktop setting; only the child process is affected. For Chromium or Electron apps, put `--force-renderer-accessibility` in the app's `launch` list yourself if you want it.
 
