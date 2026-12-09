@@ -209,6 +209,9 @@ ok 3/3 · focus w2 → w6 "Save As"
 
 Phase 2 (no tree): `ok 3/3 · focus w2 · title "*notes.txt - gedit" · changed region 210,140 880x40 (s-space)`; the changed region comes from a cheap pixel diff of before/after downscaled captures and costs ~20 tokens.
 
+Phase-2 change text (`server/changes.py`), parts joined by ` · `, in this order, each only when it applies:
+`focus w3 gedit "title"` (focus moved; title only if the window is allowed, `focus none` if nothing is focused) · `title "new title"` (same window, allowed, title changed) · `opened w5,w6` / `closed w2` (max 5 ids, then `+N`) · `region X,Y WxH` (bounding box of changed pixels, root coordinates). If nothing applies the text is `no visible change`. Titles and classes are untrusted: control characters and quotes removed, whitespace collapsed, truncated to 40 (class 24) characters. The pixel diff compares two grayscale thumbnails (longest side ~256) with a per-pixel threshold; the caller masks non-allowed windows before downscaling. Token budget ≈ 40 for a typical step (tested with ceil(len/3.5)).
+
 Costs: a typical 3-step batch with changes ≈ 40–120 tokens, versus ~800+ for a screenshot per step.
 
 On error the batch stops: `error STEP 2/3 PASSWORD_FIELD: e41 is a password field · done: 1` plus the changes from completed steps.
