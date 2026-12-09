@@ -15,7 +15,7 @@ from dbus_fast.aio import MessageBus
 
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.security.policy import WindowInfo
-from glasshand.x11.connection import Geometry, RawWindow, XConnection
+from glasshand.x11.connection import Geometry, RawFrame, RawWindow, XConnection
 from glasshand.x11.monitors import MonitorLayout
 
 _LOG = logging.getLogger(__name__)
@@ -43,7 +43,12 @@ def exe_of(pid: int | None) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class WindowSnapshot:
-    """One window as listed: its short id, policy facts, geometry and monitor."""
+    """One window as listed: its short id, policy facts, geometry and monitor.
+
+    ``geometry`` is the client rectangle. ``frame`` is the window manager's decorated
+    rectangle (title bar, borders), never smaller than ``geometry``; ``None`` means unknown and
+    ``outer`` then falls back to the client rectangle.
+    """
 
     id: str
     xid: int
@@ -51,6 +56,30 @@ class WindowSnapshot:
     geometry: Geometry
     monitor: str
     active: bool
+    frame: Geometry | None = None
+
+    @property
+    def outer(self) -> Geometry:
+        """The rectangle to hide when masking: the frame, else the client rectangle."""
+        return self.frame if self.frame is not None else self.geometry
+
+
+def frame_rect(client: Geometry, frame: RawFrame) -> Geometry:
+    """Union of the top-level ancestor and the client grown by ``_NET_FRAME_EXTENTS``.
+
+    Whichever is larger wins on each side, so the result always contains the client rectangle
+    (a lying or missing property can only be ignored, never shrink the mask).
+    """
+    left, top, right, bottom = client.x, client.y, client.x + client.width, client.y + client.height
+    if frame.extents is not None:
+        ext_left, ext_right, ext_top, ext_bottom = frame.extents
+        left, top = left - ext_left, top - ext_top
+        right, bottom = right + ext_right, bottom + ext_bottom
+    if frame.top is not None:
+        left, top = min(left, frame.top.x), min(top, frame.top.y)
+        right = max(right, frame.top.x + frame.top.width)
+        bottom = max(bottom, frame.top.y + frame.top.height)
+    return Geometry(left, top, right - left, bottom - top)
 
 
 class WindowTracker:
@@ -125,6 +154,7 @@ class WindowTracker:
             geometry=raw.geometry,
             monitor=layout.monitor_of_rect(raw.geometry),
             active=raw.xid == active,
+            frame=frame_rect(raw.geometry, self._conn.frame_facts(raw.xid)),
         )
 
 

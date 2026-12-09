@@ -15,9 +15,9 @@ from Xlib.ext import res
 
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.x11 import windows
-from glasshand.x11.connection import Geometry, MonitorInfo, RawWindow, XConnection
+from glasshand.x11.connection import Geometry, MonitorInfo, RawFrame, RawWindow, XConnection
 from glasshand.x11.monitors import OFF_SCREEN, MonitorLayout
-from glasshand.x11.windows import WindowTracker, exe_of, screen_locked
+from glasshand.x11.windows import WindowSnapshot, WindowTracker, exe_of, frame_rect, screen_locked
 
 LAYOUT = MonitorLayout.build(
     (MonitorInfo("DP-0", True, 0, 0, 1000, 800),), Geometry(0, 0, 1000, 800)
@@ -50,11 +50,19 @@ class FakeWindow:
 
     def get_geometry(self) -> SimpleNamespace:
         self._check()
-        return SimpleNamespace(width=300, height=200)
+        width, height, border = self.display.sizes.get(self.id, (300, 200, 0))
+        return SimpleNamespace(width=width, height=height, border_width=border)
 
     def translate_coords(self, win: "FakeWindow", x: int, y: int) -> SimpleNamespace:
         win._check()
         return SimpleNamespace(x=50, y=60)
+
+    def query_tree(self) -> SimpleNamespace:
+        self._check()
+        parent = self.display.parents.get(self.id, 1)
+        if parent == 0:
+            return SimpleNamespace(parent=0)  # python-xlib: plain X.NONE
+        return SimpleNamespace(parent=FakeWindow(self.display, parent))
 
     def get_wm_class(self) -> tuple[str, str] | None:
         return self.display.wm_class
@@ -75,6 +83,8 @@ class FakeDisplay:
             socket=SimpleNamespace(shutdown=lambda how: None),
         )
         self.dead: set[int] = set()
+        self.parents: dict[int, int] = {}  # absent: a child of the root (id 1)
+        self.sizes: dict[int, tuple[int, int, int]] = {}  # width, height, border
         self.wm_class: tuple[str, str] | None = ("gedit", "Gedit")
         self.props: dict[tuple[int, int], Any] = {}
         self.sent: list[tuple[Any, int]] = []
@@ -159,6 +169,62 @@ def test_window_facts_with_missing_properties() -> None:
     assert (raw.wm_instance, raw.wm_class, raw.net_wm_pid, raw.xres_pid) == ("", "", None, None)
 
 
+# -- frames ----------------------------------------------------------------------------
+
+
+def test_frame_facts_walks_up_to_the_child_of_the_root() -> None:
+    conn, fake = make()
+    fake.parents = {10: 5, 5: 1}  # client 10 inside frame 5
+    fake.sizes = {5: (320, 230, 2)}
+    fake.set_prop(10, "_NET_FRAME_EXTENTS", [4, 6, 24, 8])
+    frame = conn.frame_facts(10)
+    # translate_coords says 50,60 for everything; the border is added on every side.
+    assert frame.top == Geometry(48, 58, 324, 234)
+    assert frame.extents == (4, 6, 24, 8)
+
+
+def test_frame_facts_without_window_manager_is_the_client_itself() -> None:
+    conn, _ = make()
+    assert conn.frame_facts(10) == RawFrame(Geometry(50, 60, 300, 200), None)
+
+
+@pytest.mark.parametrize("value", [[1, 2, 3], [1, 2, 3, 4, 5]])
+def test_frame_facts_ignores_malformed_extents(value: list[int]) -> None:
+    conn, fake = make()
+    fake.set_prop(10, "_NET_FRAME_EXTENTS", value)
+    assert conn.frame_facts(10).extents is None
+
+
+def test_frame_facts_gives_up_on_deep_or_detached_trees() -> None:
+    conn, fake = make()
+    fake.parents = {i: i + 1 for i in range(10, 30)}  # never reaches the root
+    assert conn.frame_facts(10).top is None
+    fake.parents = {10: 0}
+    assert conn.frame_facts(10).top is None
+
+
+@pytest.mark.parametrize("dead", [10, 5])
+def test_frame_facts_survives_a_window_vanishing_mid_walk(dead: int) -> None:
+    conn, fake = make()
+    fake.parents = {10: 5}
+    fake.dead.add(dead)
+    assert conn.frame_facts(10) == RawFrame(None, None)
+
+
+def test_frame_rect_is_never_smaller_than_the_client() -> None:
+    client = Geometry(100, 100, 200, 100)
+    assert frame_rect(client, RawFrame(None, None)) == client
+    assert frame_rect(client, RawFrame(Geometry(120, 120, 10, 10), None)) == client
+    assert frame_rect(client, RawFrame(None, (2, 3, 20, 4))) == Geometry(98, 80, 205, 124)
+
+
+def test_frame_rect_takes_the_larger_of_top_level_and_extents() -> None:
+    client = Geometry(100, 100, 200, 100)
+    top = Geometry(90, 70, 230, 150)
+    assert frame_rect(client, RawFrame(top, (2, 2, 10, 2))) == top
+    assert frame_rect(client, RawFrame(top, (20, 2, 40, 2))) == Geometry(80, 60, 240, 160)
+
+
 def test_window_facts_gone_window_is_none() -> None:
     conn, fake = make()
     fake.dead.add(10)
@@ -229,6 +295,7 @@ class FakeConn:
         self.active: int | None = None
         self.raw: dict[int, RawWindow] = {}
         self.titles: dict[int, str] = {}
+        self.frames: dict[int, RawFrame] = {}
         self.activated: list[int] = []
 
     def client_list(self) -> tuple[int, ...]:
@@ -243,6 +310,9 @@ class FakeConn:
     def window_title(self, xid: int) -> str | None:
         return self.titles.get(xid)
 
+    def frame_facts(self, xid: int) -> RawFrame:
+        return self.frames.get(xid, RawFrame(None, None))
+
     def activate_window(self, xid: int) -> None:
         self.activated.append(xid)
 
@@ -254,6 +324,20 @@ def raw(xid: int, geometry: Geometry, pid: int | None = None) -> RawWindow:
 def tracker() -> tuple[WindowTracker, FakeConn]:
     fake = FakeConn()
     return WindowTracker(fake), fake  # type: ignore[arg-type]
+
+
+def test_snapshot_carries_the_frame_and_outer_falls_back_to_the_client() -> None:
+    track, fake = tracker()
+    client = Geometry(100, 100, 200, 200)
+    fake.raw = {10: raw(10, client), 20: raw(20, client)}
+    fake.frames = {10: RawFrame(Geometry(96, 70, 208, 234), (4, 4, 30, 4))}
+    fake.xids = (10, 20)
+    framed, bare = track.list_windows(LAYOUT)
+    assert framed.geometry == client
+    assert framed.frame == Geometry(96, 70, 208, 234)
+    assert framed.outer == Geometry(96, 70, 208, 234)
+    assert bare.frame == client
+    assert WindowSnapshot("w9", 9, framed.info, client, "m1", False).outer == client
 
 
 def test_ids_are_stable_and_never_reused() -> None:

@@ -19,7 +19,7 @@ from glasshand.security.policy import WindowInfo
 from glasshand.x11.capture import Screenshots
 from glasshand.x11.connection import Geometry, XConnection
 from glasshand.x11.monitors import MonitorLayout
-from glasshand.x11.windows import WindowSnapshot
+from glasshand.x11.windows import WindowSnapshot, WindowTracker
 
 pytestmark = pytest.mark.integration
 
@@ -181,3 +181,59 @@ def test_click_in_screenshot_space_lands_on_the_mapped_point(
             assert abs(event[2] - rx) <= TOLERANCE
             assert abs(event[3] - ry) <= TOLERANCE
     assert not conn.query_pointer().buttons_down
+
+
+WINDOW_TITLE = "glasshand-distinctive-title"
+MANAGED_WAIT_S = 5.0
+
+
+@pytest.fixture
+def managed(x_display: str) -> Iterator[int]:
+    """A normal (managed) white window with a distinctive title; the WM frames it."""
+    disp = xdisplay.Display(f"unix{x_display}")
+    root = disp.screen().root
+    win = root.create_window(
+        200, 200, 300, 200, 0, disp.screen().root_depth, X.InputOutput, X.CopyFromParent,
+        background_pixel=disp.screen().white_pixel,
+    )  # fmt: skip
+    win.set_wm_name(WINDOW_TITLE)
+    win.set_wm_class("secret", "Secret")
+    win.map()
+    disp.sync()
+    try:
+        yield int(win.id)
+    finally:
+        win.destroy()
+        disp.sync()
+        disp.close()
+
+
+def test_denied_managed_window_is_black_over_its_whole_frame(
+    conn: XConnection, managed: int
+) -> None:
+    layout = MonitorLayout.read(conn)
+    tracker = WindowTracker(conn)
+    deadline = time.monotonic() + MANAGED_WAIT_S
+    snap = None
+    while snap is None and time.monotonic() < deadline:
+        snap = next((w for w in tracker.list_windows(layout) if w.xid == managed), None)
+        if snap is None or snap.outer == snap.geometry:  # not framed yet
+            snap = None
+            time.sleep(0.05)
+    assert snap is not None, "openbox never framed the window"
+    frame = snap.outer
+    assert frame.y < snap.geometry.y  # the title bar sits above the client origin
+    shots = Screenshots(
+        conn, lambda: layout, tracker.list_windows, lambda _l: None, lambda w: w.xid != managed
+    )
+    shot = shots.capture(monitor="m1", max_side=1568)
+    scale = shot.meta.scale
+    title_y = (frame.y + snap.geometry.y) // 2  # between the frame top and the client
+    for x, y in [
+        (snap.geometry.x + 150, title_y),
+        (frame.x + 2, snap.geometry.y + 100),
+        (frame.x + frame.width - 3, snap.geometry.y + 100),
+        (snap.geometry.x + 150, frame.y + frame.height - 3),
+        (snap.geometry.x + 150, snap.geometry.y + 100),
+    ]:
+        assert _pixel(shot.png, scale, x, y) == (0, 0, 0), (x, y)

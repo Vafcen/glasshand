@@ -16,8 +16,9 @@ Masking choices (THREAT_MODEL.md §5.4-5.6):
 * Windows are listed before *and* after the grab and both sets are masked, so a window that
   moves during the grab is still covered. Minimised or off-desktop windows are masked at their
   last geometry too; that only over-masks.
-* The mask covers the client rectangle the window manager reports. Window-manager frames
-  (title bars) are not part of it; see the report in the task notes.
+* The mask covers the window's whole frame (``WindowSnapshot.outer``: title bar and borders
+  included), because a title can leak content. A capture of an *allowed* window still crops
+  to its client rectangle.
 """
 
 from collections import OrderedDict
@@ -121,7 +122,7 @@ def _fill_dead_zones(img: Image.Image, area: Geometry, layout: MonitorLayout) ->
 
 
 def _mask_window(img: Image.Image, area: Geometry, rect: Geometry) -> None:
-    """Fill ``rect`` (root coordinates) black inside ``img`` and label it."""
+    """Fill ``rect`` (a window's frame, root coordinates) black inside ``img`` and label it."""
     clipped = _intersect(area, rect)
     if clipped is None:
         return
@@ -234,7 +235,7 @@ class Screenshots:
         _fill_dead_zones(img, area, layout)
         for snap in (*before, *self._windows(layout)):
             if not self._allow(snap):
-                _mask_window(img, area, snap.geometry)
+                _mask_window(img, area, snap.outer)
         out = _downscale(img, max_side)
         return self._finish(out.convert("L") if gray else out, label, area)
 

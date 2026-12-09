@@ -1,5 +1,6 @@
 """Screenshots with a fake image source (synthetic pixels, no X server)."""
 
+import dataclasses
 import io
 from types import SimpleNamespace
 
@@ -90,6 +91,28 @@ def test_denied_window_is_black_at_full_resolution() -> None:
     assert img.getpixel((600, 500)) == WHITE
     # The label is drawn in the top-left corner of the masked rectangle.
     assert any(img.getpixel((x, y)) != BLACK for x in range(300, 420) for y in range(300, 340))
+
+
+def test_denied_window_is_masked_over_its_whole_frame() -> None:
+    client = Geometry(300, 330, 300, 200)
+    win = snap("w1", client)
+    framed = dataclasses.replace(win, frame=Geometry(296, 300, 308, 234))  # title bar above
+    shots, _ = make(windows=(framed,), denied=frozenset({"w1"}))
+    img = decode(shots.capture(max_side=1568).png).convert("RGB")
+    assert img.getpixel((450, 310)) == BLACK  # inside the title bar
+    assert img.getpixel((297, 500)) == BLACK  # inside the left border
+    assert img.getpixel((450, 532)) == BLACK  # inside the bottom border
+    assert img.getpixel((450, 299)) == WHITE
+    assert img.getpixel((604, 500)) == WHITE
+
+
+def test_allowed_window_capture_still_crops_to_the_client_rectangle() -> None:
+    win = snap("w1", Geometry(300, 330, 300, 200))
+    framed = dataclasses.replace(win, frame=Geometry(296, 300, 308, 234))
+    shots, source = make(windows=(framed,))
+    shot = shots.capture(window="w1")
+    assert source.grabs == [(300, 330, 300, 200)]
+    assert (shot.meta.origin_x, shot.meta.origin_y) == (300, 330)
 
 
 def test_masking_happens_before_downscale() -> None:

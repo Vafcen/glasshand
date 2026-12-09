@@ -55,6 +55,8 @@ _XRES_MIN_VERSION = (1, 2)  # XResQueryClientIds appeared in X-Resource 1.2.
 _ACTIVE_WINDOW_SOURCE_PAGER = 2  # EWMH source indication: a pager/tool, not an application.
 _ALL_PLANES = 0xFFFFFFFF
 _BITS_PER_PIXEL = 32
+_FRAME_EXTENTS_LEN = 4  # left, right, top, bottom
+_MAX_FRAME_DEPTH = 8
 _ROOT_DESTINATION_MASK = X.SubstructureRedirectMask | X.SubstructureNotifyMask
 _XI2_VERSION = (2, 0)
 _XI_EXTENSION = "XInputExtension"
@@ -157,6 +159,21 @@ class RawImage:
     width: int
     height: int
     rgb: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class RawFrame:
+    """What the window manager drew around a client window.
+
+    ``top`` is the outer rectangle (border included, root coordinates) of the client's
+    top-level ancestor, the child of the root: the WM frame under a reparenting window
+    manager, the client itself without one. ``None`` when it could not be found (window gone,
+    walk too deep). ``extents`` is ``_NET_FRAME_EXTENTS`` as (left, right, top, bottom), or
+    ``None`` when the WM does not set it.
+    """
+
+    top: Geometry | None
+    extents: tuple[int, int, int, int] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,6 +555,50 @@ class XConnection:
                     height=int(size.height),
                 ),
             )
+
+    def frame_facts(self, xid: int) -> RawFrame:
+        """The top-level ancestor rectangle and ``_NET_FRAME_EXTENTS`` of ``xid``.
+
+        Never raises for a vanished window: the answer is then empty and the caller falls back
+        to the client rectangle.
+        """
+        with self._budget():
+            try:
+                win = self._display.create_resource_object("window", xid)
+                extents = self._frame_extents(win)
+                top = self._top_level(win)
+            except (xerror.BadWindow, xerror.BadDrawable):
+                return RawFrame(None, None)
+            return RawFrame(top, extents)
+
+    def _frame_extents(self, win: Any) -> tuple[int, int, int, int] | None:
+        values = self._cardinals(win, "_NET_FRAME_EXTENTS", Xatom.CARDINAL)
+        if len(values) != _FRAME_EXTENTS_LEN:
+            return None
+        return (values[0], values[1], values[2], values[3])
+
+    def _top_level(self, win: Any) -> Geometry | None:
+        """Walk up to the child of the root (at most ``_MAX_FRAME_DEPTH`` levels)."""
+        root_id = int(self._root.id)
+        current = win
+        for _ in range(_MAX_FRAME_DEPTH):
+            parent_ref = current.query_tree().parent
+            # python-xlib answers a plain 0 (X.NONE) instead of a window for "no parent".
+            parent = int(getattr(parent_ref, "id", parent_ref))
+            if parent == root_id:
+                size = current.get_geometry()
+                border = int(size.border_width)
+                origin = self._root.translate_coords(current, 0, 0)
+                return Geometry(
+                    x=int(origin.x) - border,
+                    y=int(origin.y) - border,
+                    width=int(size.width) + 2 * border,
+                    height=int(size.height) + 2 * border,
+                )
+            if parent == 0:  # the window is the root itself or detached
+                return None
+            current = self._display.create_resource_object("window", parent)
+        return None
 
     def window_title(self, xid: int) -> str | None:
         """``_NET_WM_NAME``, else ``WM_NAME``; ``None`` if the window has none or is gone.
