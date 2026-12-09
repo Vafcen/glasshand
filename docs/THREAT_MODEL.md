@@ -57,7 +57,7 @@ Guarantees and mitigations:
 1. **No API holds keys.** Steps are atomic: down/up of every key happens inside one function. There is no "key down" step.
 2. **Paired release in code**: every press goes through one context manager that releases in reverse order in `finally`; modifiers last. Signal handlers in the worker raise into the main loop so `finally` runs.
 3. **Journal before action**: the worker sends `DOWN <keycode>` to the guardian and waits for the ack *before* calling XTest; sends `UP` after. The guardian therefore always knows a superset of held keys.
-4. **Guardian releases** on: worker exit of any kind (waitpid), journal socket EOF, emergency stop, any key held > `max_hold_ms` (1.5 s, covers freeze/deadlock; the frozen worker is then killed and restarted).
+4. **Guardian releases** on: worker exit of any kind (waitpid), journal socket EOF, emergency stop, any key held > `max_hold_ms` (1.5 s, covers freeze/deadlock; the frozen worker is killed first, then everything is released, and the guardian exits non-zero; it never restarts the worker, because a new worker would have no MCP stdio and the session state is lost, so the MCP client restarts the server).
 5. **Double failure**: journal mirrored to tmpfs file; next start or `glasshand release` releases listed keys, all modifiers (Shift, Ctrl, Alt, Super, AltGr, both sides) and mouse buttons 1–3. Releasing a key that is not down is harmless.
 6. **Startup cleanup**: at every start the guardian runs step 5 before anything else.
 7. **Worker dies if guardian dies** (`PR_SET_PDEATHSIG` + socket EOF), after releasing.
@@ -132,7 +132,7 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 - Node caps, batch caps, text caps; MCP input validated against schemas before execution (unknown keys rejected).
 - Rate limits (DESIGN.md §8).
 - Screen lock / user activity → no input.
-- Worker restarts at most 3 times per minute, then the bridge exits.
+- No worker restarts: on any worker exit, or a watchdog kill, the guardian releases everything and exits (distinct exit codes); the MCP client restarts the server.
 
 ### 5.9 No network — S8, A3
 

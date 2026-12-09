@@ -20,10 +20,10 @@ from glasshand.guardian.journal import Item, read_mirror
 from glasshand.guardian.supervisor import (
     EXIT_OK,
     EXIT_RELEASE_FAILED,
-    EXIT_RESTART_LIMIT,
+    EXIT_WATCHDOG,
+    EXIT_WORKER_FAILED,
     ProcessSpawner,
     ProcessWorker,
-    RestartLimiter,
     Supervisor,
     SupervisorConfig,
     exit_on_guardian_eof,
@@ -154,29 +154,6 @@ def _exits(worker: FakeWorker, at: int, status: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# RestartLimiter
-# ---------------------------------------------------------------------------
-
-
-def test_limiter_allows_three_per_minute_then_refuses() -> None:
-    clock = FakeClock()
-    limiter = RestartLimiter(clock=clock)
-    assert [limiter.allow() for _ in range(4)] == [True, True, True, False]
-
-
-def test_limiter_window_slides() -> None:
-    clock = FakeClock()
-    limiter = RestartLimiter(max_restarts=2, window_s=60, clock=clock)
-    assert limiter.allow()
-    clock.now += 30
-    assert limiter.allow()
-    assert not limiter.allow()
-    clock.now += 30  # the first restart is now 60 s old and leaves the window
-    assert limiter.allow()
-    assert not limiter.allow()
-
-
-# ---------------------------------------------------------------------------
 # Loop logic with fake workers
 # ---------------------------------------------------------------------------
 
@@ -192,41 +169,50 @@ def test_clean_worker_exit_ends_the_guardian_without_restart(world: World) -> No
     assert world.released == []
 
 
-def test_worker_exit_releases_what_was_journaled(world: World) -> None:
+def test_worker_killed_releases_and_the_guardian_exits_without_restart(world: World) -> None:
     def plan(w: FakeWorker) -> None:
-        if len(world.workers) == 1:
-            w.peer.sendall(b"DOWN key 38\n")
-        _exits(w, 3, -signal.SIGKILL if len(world.workers) == 1 else 0)
+        w.peer.sendall(b"DOWN key 38\n")
+        _exits(w, 3, -signal.SIGKILL)
 
     world.plan = plan
-    assert world.supervisor().run() == EXIT_OK
+    assert world.supervisor().run() == EXIT_WORKER_FAILED
     assert world.released == [frozenset({KEY38})]
-    assert len(world.workers) == 2  # killed worker was restarted
+    assert len(world.workers) == 1
     assert read_mirror(world.mirror).keys == frozenset()
 
 
-def test_restart_limit_gives_up_after_three_restarts(world: World) -> None:
-    world.plan = lambda w: _exits(w, 1, -signal.SIGSEGV)
-    assert world.supervisor().run() == EXIT_RESTART_LIMIT
-    assert len(world.workers) == 4  # first start plus three restarts
+def test_nonzero_worker_exit_is_a_failure(world: World) -> None:
+    world.plan = lambda w: _exits(w, 1, 5)
+    assert world.supervisor().run() == EXIT_WORKER_FAILED
+    assert len(world.workers) == 1
 
 
-def test_watchdog_kills_releases_and_restarts(world: World) -> None:
+def test_watchdog_kills_and_releases_and_the_guardian_exits(world: World) -> None:
     world.step = 0.5
 
     def plan(w: FakeWorker) -> None:
-        if len(world.workers) == 1:
-            w.peer.sendall(b"DOWN key 38\n")  # then it freezes: never exits by itself
-        else:
-            _exits(w, 2, 0)
+        w.peer.sendall(b"DOWN key 38\n")  # then it freezes: never exits by itself
 
     world.plan = plan
-    assert world.supervisor(max_hold_ms=1500).run() == EXIT_OK
-    first = world.workers[0]
-    assert first.killed
-    assert first.polls >= 4  # not killed before the key was held for 1.5 s of fake time
+    assert world.supervisor(max_hold_ms=1500).run() == EXIT_WATCHDOG
+    worker = world.workers[0]
+    assert worker.killed
+    assert worker.polls >= 4  # not killed before the key was held for 1.5 s of fake time
     assert world.released == [frozenset({KEY38})]
-    assert len(world.workers) == 2
+    assert len(world.workers) == 1
+
+
+def test_watchdog_release_failure_is_reported_as_such(world: World) -> None:
+    world.step = 2.0
+
+    def plan(w: FakeWorker) -> None:
+        w.peer.sendall(b"DOWN key 38\n")
+        world.release_error = RuntimeError("x connection lost")
+
+    world.plan = plan
+    assert world.supervisor(max_hold_ms=1500).run() == EXIT_RELEASE_FAILED
+    assert world.workers[0].killed
+    assert read_mirror(world.mirror).keys == frozenset({38})
 
 
 def test_watchdog_does_not_fire_before_the_limit(world: World) -> None:
@@ -274,7 +260,7 @@ def test_second_signal_is_forwarded_too_without_moving_the_deadline(world: World
         w.actions[3] = w.kill
 
     world.plan = plan
-    assert sup.run() == EXIT_OK
+    assert sup.run() == EXIT_WORKER_FAILED
     assert world.workers[0].signals == [signal.SIGTERM, signal.SIGINT]
 
 
@@ -288,7 +274,7 @@ def test_signal_is_forwarded_and_ends_the_guardian(world: World) -> None:
     world.plan = plan
     assert sup.run() == EXIT_OK
     assert world.workers[0].signals == [signal.SIGTERM]
-    assert len(world.workers) == 1  # no restart while stopping
+    assert len(world.workers) == 1
 
 
 def test_stuck_worker_is_killed_after_the_grace_period(world: World) -> None:
@@ -301,7 +287,7 @@ def test_stuck_worker_is_killed_after_the_grace_period(world: World) -> None:
         w.actions[1] = lambda: sup.request_stop(signal.SIGINT)
 
     world.plan = plan
-    assert sup.run() == EXIT_OK
+    assert sup.run() == EXIT_WORKER_FAILED
     worker = world.workers[0]
     assert worker.signals == [signal.SIGINT]
     assert worker.killed
@@ -422,26 +408,6 @@ def test_spawner_hands_over_stdio_and_only_the_journal_fd() -> None:
     finally:
         for fd in (stdin_w, stdout_r):
             os.close(fd)
-        parent.close()
-        child.close()
-
-
-def test_restarted_workers_get_devnull_and_the_stdio_is_closed_only_once() -> None:
-    parent, child = socket.socketpair()
-    stdin_r, stdin_w = os.pipe()
-    stdout_r, stdout_w = os.pipe()
-    code = "import os, sys; sys.exit(0 if os.read(0, 1) == b'' and os.write(1, b'x') == 1 else 7)"
-    spawner = ProcessSpawner(_py(code), stdin_fd=stdin_r, stdout_fd=stdout_w)
-    os.close(stdin_w)  # EOF for the first worker too
-    try:
-        first = spawner(child.fileno())
-        first.wait()
-        second = spawner(child.fileno())  # stdin_r/stdout_w are already closed: must not be used
-        assert second.wait() == 0
-        first.close()
-        second.close()
-    finally:
-        os.close(stdout_r)
         parent.close()
         child.close()
 

@@ -52,8 +52,6 @@ def guardian(workdir: Path, mode: str, max_hold_ms: float) -> int:
 def worker(workdir: Path, mode: str, journal_fd: int) -> int:
     watch_fd = os.dup(journal_fd)  # same socket: for the hang-up watcher in "eof" mode
     client = journal_client_from_fd(journal_fd)
-    first = not (workdir / "ran-before").exists()
-    (workdir / "ran-before").touch()
     if mode == "pdeath":
 
         def on_term(_signum: int, _frame: object) -> None:
@@ -65,8 +63,7 @@ def worker(workdir: Path, mode: str, journal_fd: int) -> int:
     elif mode == "eof":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)  # only the EOF path may end this worker
         exit_on_guardian_eof(watch_fd, lambda: _stamp(workdir / "worker.log", "eof"))
-    if mode != "hold-once" or first:
-        client.down_key(KEYCODE)
+    client.down_key(KEYCODE)
     _stamp(workdir / "worker.log", f"ready {os.getpid()}")
     if mode == "stdin":
         sys.stdin.buffer.read()  # blocks until the MCP client closes stdin

@@ -283,7 +283,7 @@ Timeouts (all configurable downwards only):
 | `act` total | 30 s |
 | `wait` step | 10 s |
 | `launch` | 15 s |
-| key held (guardian) | 1.5 s, then forced release and worker restart |
+| key held (guardian) | 1.5 s, then the worker is killed, everything is released and the guardian exits non-zero (the MCP client restarts the server) |
 
 ## 7. Enabling AT-SPI without the screen-reader toggle
 

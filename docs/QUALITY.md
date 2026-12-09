@@ -61,7 +61,7 @@ Each test ends by asserting no keys/buttons down (XQueryKeymap) within the state
 | K1 | Exception injected between modifier down and key down in `ctrl+shift+t` | all released when the step returns |
 | K2 | SIGTERM to worker while typing 500 chars | released ≤ 200 ms |
 | K3 | SIGKILL to worker right after a key-down (test hook pauses there) | guardian releases ≤ 200 ms |
-| K4 | SIGSTOP worker after key-down | guardian releases ≤ `max_hold_ms` + 200 ms, worker restarted |
+| K4 | SIGSTOP worker after key-down | guardian releases ≤ `max_hold_ms` + 200 ms, worker killed, guardian exits non-zero (no restart) |
 | K5 | SIGKILL guardian and worker together after a key-down | next start (and `glasshand release`) releases from the tmpfs journal |
 | K6 | Guardian killed alone | worker releases and exits ≤ 200 ms |
 | K7 | Drag interrupted by exception | button 1 up |

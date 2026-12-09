@@ -17,7 +17,7 @@ Goal: `status`, `windows`, `screenshot`, `act` (no element ids) and `launch` wor
 | P2-07 | `x11/connection.py` typed facade over python-xlib (XTest, keymap, query pointer/keymap) | Sonnet | mypy strict clean outside the facade; integration test against Xvfb |
 | P2-08 | `input/keymap.py`: char → (keycode, level) without remapping | Sonnet | covers ASCII + Latin-1 on `us` and `es` layouts; unmappable chars listed; K9 passes |
 | P2-09 | `guardian/journal.py`: DOWN/UP protocol over socketpair + tmpfs mirror | Sonnet, Opus review | unit tests incl. partial writes and EOF; mirror updated before ack |
-| P2-10 | `guardian/supervisor.py`: fork/exec, stdio handover, waitpid, signal forwarding, release-on-exit, max-hold watchdog, restart limit | Sonnet, Opus review | K3, K4, K6, K10 pass |
+| P2-10 | `guardian/supervisor.py`: fork/exec, stdio handover, waitpid, signal forwarding, release-on-exit, max-hold watchdog (kill, release, guardian exits; no worker restart) | Sonnet, Opus review | K3, K4, K6, K10 pass |
 | P2-11 | `input/keyboard.py`: chord and text with paired release, journaled, chunked focus re-check | Sonnet, Opus review | K1, K2, K8 pass; keylog app sees exact text; FOCUS_CHANGED test with `focus_thief.py` |
 | P2-12 | Startup cleanup and `glasshand release` CLI | Sonnet | K5 passes |
 | P2-13 | `input/pointer.py`: move, click, double, right, scroll, drag with `finally` release | Sonnet | K7 passes; keylog app records clicks at expected coords (±1 px) |

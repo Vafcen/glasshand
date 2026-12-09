@@ -8,21 +8,21 @@ DESIGN.md §1.1 and THREAT_MODEL.md §5.1/§5.8. The guardian is the parent proc
   stdin reaches the worker only;
 * it serves a :class:`~glasshand.guardian.journal.JournalServer` and reaps the worker (pidfd when
   available, ``waitpid(WNOHANG)`` on every tick otherwise);
-* on worker exit of any kind it calls ``release_all()``; a worker that exits with status 0 ends
-  the guardian too (the client went away), any other exit restarts the worker, at most
-  ``max_restarts`` times per ``window`` (default 3 per minute), then the guardian gives up;
+* on worker exit of any kind it calls ``release_all()``, reaps the worker and the guardian
+  exits. The worker is never restarted: a new worker would have no MCP stdio and the JSON-RPC
+  session state is gone, so the MCP client restarts the whole server instead. Exit codes:
+  ``EXIT_OK`` (0: worker exited 0, or ended by the signal forwarded to it), ``EXIT_WORKER_FAILED``
+  (2: non-zero exit or killed by another signal), ``EXIT_WATCHDOG`` (3: a key was held longer than
+  ``max_hold_ms``), ``EXIT_RELEASE_FAILED`` (4: the release callback failed, the mirror file
+  still lists the keys);
 * a key held longer than ``max_hold_ms`` means the worker is frozen: the worker is killed
-  (SIGKILL), everything is released and a new worker is started;
-* SIGTERM/SIGINT/SIGHUP are forwarded to the worker and the guardian exits once it is gone.
+  (SIGKILL) first so it cannot press anything else, then everything is released;
+* SIGTERM/SIGINT/SIGHUP are forwarded to the worker (SIGKILL after a grace period) and the
+  guardian exits once it is gone.
 
 The actual X release is an injected callback. Nothing here touches X11. The worker side helpers
 (``set_parent_death_signal``, ``exit_on_guardian_eof``, ``journal_client_from_fd``) are at the
 bottom of the module.
-
-Restarted workers get ``/dev/null`` for stdin/stdout: the guardian no longer owns the MCP stdio
-after the first spawn (that is what makes EOF reach the worker only), so a restarted worker
-cannot continue the MCP session; it exists so the journal and the restart accounting keep
-working, and it normally exits at once on stdin EOF.
 """
 
 import contextlib
@@ -35,7 +35,6 @@ import socket
 import sys
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,44 +44,18 @@ from typing import Protocol
 from glasshand.guardian.journal import Connection, Item, JournalClient, JournalServer
 
 DEFAULT_MAX_HOLD_MS = 1500.0
-DEFAULT_MAX_RESTARTS = 3
-DEFAULT_RESTART_WINDOW_S = 60.0
 DEFAULT_SHUTDOWN_GRACE_S = 5.0
 DEFAULT_TICK_S = 0.02
 
 EXIT_OK = 0
-EXIT_RESTART_LIMIT = 3
+EXIT_WORKER_FAILED = 2
+EXIT_WATCHDOG = 3
 EXIT_RELEASE_FAILED = 4
 
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 _PR_SET_PDEATHSIG = 1
 _UNKNOWN_EXIT_CODE = 1
-
-
-class RestartLimiter:
-    """Allow at most ``max_restarts`` restarts within a sliding ``window_s`` seconds."""
-
-    def __init__(
-        self,
-        max_restarts: int = DEFAULT_MAX_RESTARTS,
-        window_s: float = DEFAULT_RESTART_WINDOW_S,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._max = max_restarts
-        self._window = window_s
-        self._clock = clock
-        self._times: deque[float] = deque()
-
-    def allow(self) -> bool:
-        """Record a restart and return True, or return False when the budget is used up."""
-        now = self._clock()
-        while self._times and now - self._times[0] >= self._window:
-            self._times.popleft()
-        if len(self._times) >= self._max:
-            return False
-        self._times.append(now)
-        return True
 
 
 # ---------------------------------------------------------------------------
@@ -180,10 +153,10 @@ def worker_argv(journal_fd: int) -> list[str]:
 class ProcessSpawner:
     """``posix_spawn`` the worker; hand over stdin/stdout once, then give up the guardian's copies.
 
-    The first worker gets ``stdin_fd``/``stdout_fd`` as its stdin/stdout and the spawner then
-    closes them (descriptors 0-2 are replaced by ``/dev/null`` instead, so that no later
-    descriptor can take their number). Later workers get ``/dev/null``. stderr is always
-    inherited. Only the journal descriptor is made inheritable, and only for the spawn.
+    The worker gets ``stdin_fd``/``stdout_fd`` as its stdin/stdout and the spawner then closes
+    them (descriptors 0-2 are replaced by ``/dev/null`` instead, so that no later descriptor can
+    take their number). Single use: there is no second worker. stderr is inherited. Only the
+    journal descriptor is made inheritable, and only for the spawn.
     """
 
     def __init__(
@@ -197,27 +170,19 @@ class ProcessSpawner:
         self._env = dict(os.environ) if env is None else dict(env)
         self._stdin_fd = stdin_fd
         self._stdout_fd = stdout_fd
-        self._stdio_owned = True
 
     def __call__(self, journal_fd: int) -> Worker:
         argv = list(self._argv(journal_fd))
-        devnull = -1
-        if self._stdio_owned:
-            in_fd, out_fd = self._stdin_fd, self._stdout_fd
-        else:
-            devnull = os.open(os.devnull, os.O_RDWR | os.O_CLOEXEC)
-            in_fd = out_fd = devnull
-        actions = [(os.POSIX_SPAWN_DUP2, in_fd, 0), (os.POSIX_SPAWN_DUP2, out_fd, 1)]
+        actions = [
+            (os.POSIX_SPAWN_DUP2, self._stdin_fd, 0),
+            (os.POSIX_SPAWN_DUP2, self._stdout_fd, 1),
+        ]
         os.set_inheritable(journal_fd, True)
         try:
             pid = os.posix_spawn(argv[0], argv, self._env, file_actions=actions)
         finally:
             os.set_inheritable(journal_fd, False)
-            if devnull >= 0:
-                os.close(devnull)
-        if self._stdio_owned:
-            self._stdio_owned = False
-            self._give_up_stdio()
+        self._give_up_stdio()
         return ProcessWorker(pid)
 
     def _give_up_stdio(self) -> None:
@@ -244,8 +209,6 @@ class SupervisorConfig:
     max_hold_ms: float = DEFAULT_MAX_HOLD_MS
     shutdown_grace_s: float = DEFAULT_SHUTDOWN_GRACE_S
     tick_s: float = DEFAULT_TICK_S
-    max_restarts: int = DEFAULT_MAX_RESTARTS
-    restart_window_s: float = DEFAULT_RESTART_WINDOW_S
     install_signals: bool = True
 
 
@@ -264,10 +227,10 @@ class Supervisor:
         self._release = release
         self._mirror_path = mirror_path
         self._config = config
-        self._limiter = RestartLimiter(config.max_restarts, config.restart_window_s, clock)
         self._clock = clock
         self._pending_signals: list[int] = []
         self._stopping = False
+        self._forwarded: set[int] = set()
         self._stop_deadline = 0.0
         self._worker: Worker | None = None
         self._server: JournalServer | None = None
@@ -313,10 +276,10 @@ class Supervisor:
             if now >= self._stop_deadline:
                 worker.kill()  # ignores the forwarded signal: do not wait for it forever
         elif self._server is not None and self._server.overdue(now, self._config.max_hold_ms):
-            self._log("a key was held too long: killing and restarting the worker")
+            self._log("a key was held too long: killing the worker")
             worker.kill()
             self._release_safely()  # may fail; _worker_exited retries once
-            return self._worker_exited(worker.wait())
+            return self._worker_exited(worker.wait(), watchdog=True)
         return None
 
     def _serve_journal(self) -> bool:
@@ -338,22 +301,21 @@ class Supervisor:
             if not self._stopping:
                 self._stopping = True
                 self._stop_deadline = self._clock() + self._config.shutdown_grace_s
+            self._forwarded.add(signum)
             self._worker.send_signal(signum)
 
-    def _worker_exited(self, status: int) -> int | None:
+    def _worker_exited(self, status: int, *, watchdog: bool = False) -> int:
         released = self._release_safely()
         self._teardown_worker()
         if not released:
             self._log("giving up: the held keys could not be released")
             return EXIT_RELEASE_FAILED
-        if self._stopping or status == 0:
+        if watchdog:
+            return EXIT_WATCHDOG
+        if status == 0 or -status in self._forwarded:
             return EXIT_OK
-        if not self._limiter.allow():
-            self._log("giving up: the worker keeps failing")
-            return EXIT_RESTART_LIMIT
-        self._log(f"worker exited with status {status}: restarting")
-        self._start_worker()
-        return None
+        self._log(f"worker exited with status {status}")
+        return EXIT_WORKER_FAILED
 
     def _abort_release_failed(self) -> int:
         """Releasing failed in the journal session: stop the worker, keep the mirror, give up."""

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from glasshand.guardian.supervisor import EXIT_OK, EXIT_WATCHDOG, EXIT_WORKER_FAILED
+
 pytestmark = pytest.mark.regression
 
 HARNESS = Path(__file__).resolve().parent.parent / "guardian_harness.py"
@@ -123,27 +125,24 @@ def test_k3_worker_sigkill_releases_within_200ms(rig_factory: Callable[..., Rig]
     released_at, items = rig.first_release()
     assert items == "key:38"
     assert released_at - killed_at < BOUND_S
-    rig.wait_workers(2)  # restarted
-    os.kill(rig.pid, signal.SIGTERM)
-    assert rig.wait_exit() == 0
+    assert rig.wait_exit() == EXIT_WORKER_FAILED  # no restart: the MCP client restarts us
+    assert rig.worker_pids() == [worker]
 
 
-def test_k4_worker_sigstop_released_by_watchdog_and_restarted(
+def test_k4_worker_sigstop_released_by_watchdog_worker_killed_guardian_exits(
     rig_factory: Callable[..., Rig],
 ) -> None:
-    rig = rig_factory("hold-once")
+    rig = rig_factory("hold")
     (worker,) = rig.wait_workers(1)
     stopped_at = time.monotonic()
     os.kill(worker, signal.SIGSTOP)
     released_at, items = rig.first_release()
     assert items == "key:38"
     assert released_at - stopped_at < MAX_HOLD_MS / 1000 + BOUND_S
-    first, second = rig.wait_workers(2)
-    assert first == worker != second
-    assert _wait_for(lambda: True if _gone(worker) else None)  # the frozen worker was killed
-    os.kill(rig.pid, signal.SIGTERM)
-    assert rig.wait_exit() == 0
-    assert len(rig.lines("release.log")) == 1  # the restarted worker held nothing
+    assert rig.wait_exit() == EXIT_WATCHDOG
+    assert _gone(worker)  # the frozen worker was killed
+    assert rig.worker_pids() == [worker]  # and not restarted
+    assert len(rig.lines("release.log")) == 1
 
 
 def test_k6_guardian_killed_worker_sees_eof_and_exits_within_200ms(
@@ -177,6 +176,6 @@ def test_k10_stdin_closed_mid_batch_worker_exits_and_keys_are_released(
     released_at, items = rig.first_release()
     assert items == "key:38"
     assert released_at - closed_at < BOUND_S
-    assert rig.wait_exit() == 0  # a clean worker exit ends the guardian: no restart
+    assert rig.wait_exit() == EXIT_OK  # a clean worker exit ends the guardian
     assert _gone(worker)
     assert rig.worker_pids() == [worker]
