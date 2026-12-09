@@ -1,4 +1,4 @@
-# glasshand: phases 2 to 4
+# Glasshand: phases 2 to 4
 
 Each task is small enough for one agent session and one PR. "Model" is the suggested agent: **Haiku** for mechanical work with a clear spec, **Sonnet** for logic, **Opus review** where a mistake could repeat a historical failure (the task is still implemented by Sonnet; Opus reviews the PR). Every task's done-definition includes: CI green, tests for the new code, coverage thresholds kept (QUALITY.md §5).
 

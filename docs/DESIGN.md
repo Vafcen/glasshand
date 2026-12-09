@@ -1,4 +1,4 @@
-# glasshand: design
+# Glasshand: design
 
 Scope: local MCP server (stdio) in Python that lets an AI agent operate a GNOME 46 desktop on X11 (Zorin OS 18, Ubuntu 24.04 base, Python 3.12). This document fixes the architecture and the API; the threat model is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
@@ -17,7 +17,7 @@ Design goals, in priority order: (1) never harm the user's session, (2) never ac
 MCP client (Claude Code, etc.)
    │ stdio (JSON-RPC)  — no sockets, no ports
    ▼
-┌──────────── glasshand guardian (parent process, small) ──────────────┐
+┌──────────── Glasshand guardian (parent process, small) ──────────────┐
 │ emergency hotkey (XGrabKey) · stop file · user-activity detection    │
 │ key journal · max-hold watchdog · release-all on any worker exit     │
 └──────┬─────────────── socketpair(AF_UNIX) ────────────────────────────┘

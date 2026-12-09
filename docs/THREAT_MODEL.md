@@ -1,4 +1,4 @@
-# glasshand: threat model
+# Glasshand: threat model
 
 Method: STRIDE per surface, plus the two historical failures as first-class "safety" threats. Architecture and names refer to [DESIGN.md](DESIGN.md).
 

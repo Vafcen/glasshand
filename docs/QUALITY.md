@@ -1,4 +1,4 @@
-# glasshand: quality, tests and CI
+# Glasshand: quality, tests and CI
 
 Rule zero: **nothing reaches `main` without green CI**, and nothing runs on the real desktop before passing the manual nested-session checklist (§6).
 
