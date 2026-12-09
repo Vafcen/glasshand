@@ -563,3 +563,18 @@ async def test_malformed_call_is_invalid_args_and_never_sent() -> None:
         await bus.call("not a name", "/x", "a.B", "M")
     assert info.value.code is ErrorCode.INVALID_ARGS
     assert atspi.sent == []
+
+
+@sync
+async def test_a_known_shell_process_is_never_called() -> None:
+    apps: dict[str, tuple[str | None, int | None]] = {":1.3": ("renamed", 101)}  # exe is shell
+    seen: list[tuple[str, str]] = []
+    handler = registry_handler([[":1.3", "/p"]], apps)
+
+    def spy(msg: Message) -> Message | None:
+        seen.append((str(msg.destination), str(msg.member)))
+        return handler(msg)
+
+    bus, _ = await connected(spy, exe_lookup=lookup)
+    assert await bus.applications() == []
+    assert (":1.3", "Get") not in seen

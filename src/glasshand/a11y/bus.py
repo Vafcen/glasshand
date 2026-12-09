@@ -243,10 +243,10 @@ class A11yBus:
     async def applications(self) -> list[AppRef]:
         """The registry's application roots, without gnome-shell.
 
-        An application is dropped when either its accessible name or its process
-        (``GetConnectionUnixProcessID`` then ``/proc/<pid>/exe``) says gnome-shell, and also
-        when neither signal can be read (fail closed). A frozen app whose process is known to
-        be something else stays listed.
+        An application is dropped when its process (``GetConnectionUnixProcessID`` then
+        ``/proc/<pid>/exe``) or its accessible name says gnome-shell, and also when neither can
+        be read (fail closed). A recognised gnome-shell process is never asked for its name. A
+        frozen app whose process is known to be something else stays listed.
         """
         body = await self.call(_REGISTRY_NAME, _REGISTRY_ROOT, _ACCESSIBLE_INTERFACE, "GetChildren")
         refs = _parse_refs(body)
@@ -254,13 +254,19 @@ class A11yBus:
         return [ref for ref, shell in zip(refs, verdicts, strict=True) if shell is False]
 
     async def _is_shell(self, ref: AppRef) -> bool | None:
-        """``True`` for gnome-shell, ``False`` when proven otherwise, ``None`` when unknown."""
-        by_name, by_pid = await asyncio.gather(
-            self._name_says_shell(ref), self._pid_says_shell(ref)
-        )
-        if by_name or by_pid:
+        """``True`` for gnome-shell, ``False`` when proven otherwise, ``None`` when unknown.
+
+        The process is asked first (a call to the bus daemon, not to the app), so a recognised
+        gnome-shell is never sent a single call. Otherwise the app's accessible name is read
+        too: either signal saying gnome-shell drops it (helpers may run under another exe).
+        """
+        by_pid = await self._pid_says_shell(ref)
+        if by_pid:
             return True
-        if by_name is None and by_pid is None:
+        by_name = await self._name_says_shell(ref)
+        if by_name:
+            return True
+        if by_pid is None and by_name is None:
             return None
         return False
 
