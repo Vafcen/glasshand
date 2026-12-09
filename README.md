@@ -122,6 +122,8 @@ Other clients (JSON):
 
 `act` steps: `click` (`button`, `count`), `type`, `key`, `scroll` (`at`, `amount`), `drag`, `focus`, `wait`. Options: `return` (`changes`, `none`, `screenshot`), `settle_ms`. Phase 3 will add the `view` tool and element ids.
 
+`launch` starts the configured argv exactly as written (nothing is added) with a rebuilt environment: only a fixed set of variables plus `DISPLAY` pass through, `NO_AT_BRIDGE` is never passed on, and `GNOME_ACCESSIBILITY=1`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` and `ACCESSIBILITY_ENABLED=1` are set. That makes GTK3 and Qt apps register on the AT-SPI bus without any desktop setting; only the child process is affected. For Chromium or Electron apps, put `--force-renderer-accessibility` in the app's `launch` list yourself if you want it.
+
 Errors arrive as one line, `error <CODE>: <message>` (inside `act`: `error STEP i/n CODE: message · done: k`). Codes an agent may see:
 
 | Code | Meaning |

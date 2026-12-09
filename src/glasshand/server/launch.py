@@ -52,10 +52,16 @@ A11Y_ENVIRONMENT: Final = {
 
 
 def child_environment(display: str, parent: Mapping[str, str]) -> dict[str, str]:
-    """The environment of a launched app: the fixed set, ``DISPLAY`` and the a11y switches."""
+    """The environment of a launched app: the fixed set, ``DISPLAY`` and the a11y switches.
+
+    Pure: ``parent`` is only read. The switches win over any value in ``parent``, and
+    ``NO_AT_BRIDGE`` is dropped even if it were ever added to ``PASSED_THROUGH``, because it
+    would stop GTK3 from registering on the AT-SPI bus.
+    """
     env = {name: parent[name] for name in PASSED_THROUGH if name in parent}
     env["DISPLAY"] = display
     env.update(A11Y_ENVIRONMENT)
+    env.pop("NO_AT_BRIDGE", None)
     return env
 
 
