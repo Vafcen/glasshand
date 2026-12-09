@@ -35,6 +35,7 @@ from typing import Any, Self
 from Xlib import X
 from Xlib import display as xdisplay
 from Xlib import error as xerror
+from Xlib.ext import randr
 
 from glasshand.errors import ErrorCode, GlasshandError
 
@@ -58,6 +59,18 @@ class XConnectionError(Exception):
 class Geometry:
     """Position and size of a window, in pixels."""
 
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorInfo:
+    """One RandR 1.5 monitor in root coordinates, as the server reports it."""
+
+    name: str
+    primary: bool
     x: int
     y: int
     width: int
@@ -115,6 +128,7 @@ class XConnection:
         self._max_keycode = int(display.display.info.max_keycode)
         self._closed = False
         self._timed_out = False
+        self._randr_first_event: int | None = None
 
     @classmethod
     def open(cls, display: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> Self:
@@ -226,6 +240,65 @@ class XConnection:
                 width=int(reply.width),
                 height=int(reply.height),
             )
+
+    # -- RandR monitors --------------------------------------------------------------
+
+    def monitors(self) -> tuple[MonitorInfo, ...]:
+        """Return the active RandR 1.5 monitors (``GetMonitors``), in server order."""
+        if not self._has_randr_monitors():
+            msg = "the X server has no RandR 1.5 monitor support"
+            raise XConnectionError(msg)
+        with self._budget():
+            reply = self._root.xrandr_get_monitors(is_active=True)
+            return tuple(
+                MonitorInfo(
+                    name=str(self._display.get_atom_name(info.name)),
+                    primary=bool(info.primary),
+                    x=int(info.x),
+                    y=int(info.y),
+                    width=int(info.width_in_pixels),
+                    height=int(info.height_in_pixels),
+                )
+                for info in reply.monitors
+            )
+
+    def select_monitor_events(self) -> None:
+        """Ask the server for RandR screen, CRTC and output change events on the root."""
+        if not self._has_randr_monitors():
+            msg = "the X server has no RandR 1.5 monitor support"
+            raise XConnectionError(msg)
+        mask = (
+            randr.RRScreenChangeNotifyMask
+            | randr.RRCrtcChangeNotifyMask
+            | randr.RROutputChangeNotifyMask
+        )
+        with self._budget():
+            self._root.xrandr_select_input(mask)
+            self._display.sync()
+            self._randr_first_event = int(self._display.query_extension("RANDR").first_event)
+
+    def poll_monitor_change(self) -> bool:
+        """Drain pending events without blocking; ``True`` if any was a RandR change.
+
+        Requires ``select_monitor_events`` to have been called first.
+        """
+        if self._randr_first_event is None:
+            msg = "select_monitor_events() has not been called"
+            raise XConnectionError(msg)
+        first = self._randr_first_event
+        changed = False
+        with self._budget():
+            for _ in range(int(self._display.pending_events())):
+                event = self._display.next_event()
+                # RRScreenChangeNotify is first_event + 0, RRNotify is first_event + 1.
+                if int(event.type) in (first + randr.RRScreenChangeNotify, first + randr.RRNotify):
+                    changed = True
+        return changed
+
+    def _has_randr_monitors(self) -> bool:
+        return bool(self._display.has_extension("RANDR")) and hasattr(
+            self._root, "xrandr_get_monitors"
+        )
 
     # -- time budget -----------------------------------------------------------------
 
