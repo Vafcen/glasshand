@@ -16,7 +16,9 @@ Every ``act`` step passes the same gates, in this order (THREAT_MODEL.md §5.3-5
 5. rate limiter (the batch's ``act`` token is taken at step 1);
 6. the input module.
 
-While text is typed, gates 1-2 and the focused window are re-checked before every character, so
+While text is typed, the focused element is re-classified before every chunk of 20 characters
+(a sensitive or unknown verdict stops with PASSWORD_FIELD), and gates 1-2 and the focused
+window are re-checked before every character, so
 an emergency stop, user input or a focus change aborts at the next character.
 
 The batch stops at the first error: ``error STEP i/n CODE: message · done: k`` plus the changes of
@@ -49,7 +51,7 @@ from glasshand.config import Limits as ConfigLimits
 from glasshand.errors import ErrorCode, GlasshandError, format_error
 from glasshand.guardian.journal import GuardianState, JournalError
 from glasshand.guardian.stopfile import stop_requested
-from glasshand.input.keyboard import BeforeChunk, FocusCheck
+from glasshand.input.keyboard import CHUNK_CHARS, BeforeChunk, FocusCheck
 from glasshand.security.audit import AuditLog, Point, SecurityEvent, StepType, Target
 from glasshand.security.policy import (
     ChordError,
@@ -441,6 +443,7 @@ class _Gate:
     """What the policy stage resolved for one step: the window and root points it acts on."""
 
     window: WindowSnapshot | None = None
+    app: AppConfig | None = None
     points: tuple[tuple[int, int], ...] = ()
 
 
@@ -860,7 +863,7 @@ class _Batch:
         if self._changes and self.before is None:
             self._start_changes()
         # Gate 6: input.
-        self._input(step, gate)
+        await self._input(step, gate)
 
     def _start_changes(self) -> None:
         focus = self._s.desktop.focused()
@@ -934,18 +937,26 @@ class _Batch:
         if window is None:
             raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, "no window has the focus")
         gate.window = window
-        app = self._require_allowed(window)
+        app = gate.app = self._require_allowed(window)
         if navigation:
             return
         if is_sensitive_window(window.info):
             raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
+        await self._check_element(window, app)
+
+    async def _check_element(self, window: WindowSnapshot, app: AppConfig, typed: int = 0) -> None:
+        """Refuse unless the focused element of ``window`` may be typed into right now.
+
+        ``typed`` (characters already sent in this step) goes into the message, never the text.
+        """
         classify = self._s.classify_focus
         verdict = None if classify is None else await classify(window)
         if verdict is not None:
             if verdict.sensitive:
+                done = f"; {typed} characters typed" if typed else ""
                 raise GlasshandError(
                     ErrorCode.PASSWORD_FIELD,
-                    f"the focused field of {window.id} is sensitive ({verdict.reason})",
+                    f"the focused field of {window.id} is sensitive ({verdict.reason}){done}",
                 )
             return
         if not app.type_without_a11y:
@@ -976,7 +987,7 @@ class _Batch:
 
     # -- gate 6 ------------------------------------------------------------------------
 
-    def _input(self, step: Step, gate: _Gate) -> None:
+    async def _input(self, step: Step, gate: _Gate) -> None:
         if isinstance(step, ClickStep):
             (x, y), *_ = gate.points
             self._s.pointer.click(x, y, step.button, step.count)
@@ -987,19 +998,32 @@ class _Batch:
             start, end = gate.points
             self._s.pointer.drag(start, end)
         elif isinstance(step, TypeStep):
-            assert gate.window is not None  # noqa: S101 - set by the policy stage
-            xid = gate.window.xid
-            self._s.keyboard.type_text(
-                step.text,
-                lambda: self._app._check_still(xid),
-                before_chunk=self._pace,
-            )
+            await self._type(step.text, gate)
         elif isinstance(step, KeyStep):
             self._s.keyboard.press_chord(step.chord)
         elif isinstance(step, FocusStep):
             self._s.desktop.activate(step.window)
         else:
             self._wait(step.ms / 1000)
+
+    async def _type(self, text: str, gate: _Gate) -> None:
+        """Type in chunks, re-classifying the focused element before every one.
+
+        An application can move the focus inside the same window while text is typed (an OTP
+        box that advances, a field that tabs on Enter, a page script), which the per-character
+        X focus check cannot see. A sensitive or unknown verdict stops at the chunk boundary.
+        """
+        window, app = gate.window, gate.app
+        assert window is not None  # noqa: S101 - set by the policy stage
+        assert app is not None  # noqa: S101 - set by the policy stage
+        xid = window.xid
+        for start in range(0, len(text), CHUNK_CHARS):
+            await self._check_element(window, app, start)
+            self._s.keyboard.type_text(
+                text[start : start + CHUNK_CHARS],
+                lambda: self._app._check_still(xid),
+                before_chunk=self._pace,
+            )
 
     def _pace(self, chars: int) -> None:
         """Typing pacer: wait for the limiter's tokens (bounded), then let the chunk go."""

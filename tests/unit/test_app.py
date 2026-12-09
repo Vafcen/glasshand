@@ -929,7 +929,7 @@ def test_phase3_typing_needs_a_not_sensitive_focused_element(world: World) -> No
     # Firefox has no type_without_a11y: AT-SPI is what lets it through.
     world.desktop.focus = "w2"
     assert text_of(act(world, [{"type": "hi"}, {"key": "ctrl+a"}])).startswith("ok 2/2")
-    assert seen == [12, 12]
+    assert seen == [12, 12, 12]  # the gate, one chunk, the key's gate
     assert world.keys.typed
 
 
@@ -949,6 +949,48 @@ def test_phase3_sensitive_or_unknown_focus_is_refused_and_audited(
     assert "hunter2" not in json.dumps(records)
     assert "PASSWORD_FIELD" in text_of(act(world, [{"key": "a"}]))
     assert not world.keys.chords
+
+
+def sequence(*answers: Sensitivity | None) -> Classifier:
+    """Verdicts in order; the last one repeats."""
+    queue = list(answers)
+
+    async def classify(_window: WindowSnapshot) -> Sensitivity | None:
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    return classify
+
+
+def test_focus_moving_to_a_password_field_mid_text_stops_at_the_chunk(world: World) -> None:
+    # gate, chunk 1, then the focus moved inside the window: chunk 2 must not be typed.
+    world.classify_focus = sequence(NOT_SENSITIVE, NOT_SENSITIVE, Sensitivity(Reason.PASSWORD_ROLE))
+    secret = "a" * 20 + "SECRETTAIL" * 3
+    text = text_of(act(world, [{"type": secret}]))
+    assert text.startswith("error STEP 1/1 PASSWORD_FIELD")
+    assert "20 characters typed" in text
+    assert "SECRETTAIL" not in text
+    assert "".join(world.keys.typed) == "a" * 20
+    assert "SECRETTAIL" not in json.dumps(world.audit())
+
+
+def test_losing_at_spi_mid_text_stops_unless_type_without_a11y(tmp_path: Path) -> None:
+    firefox = World(tmp_path / "ff")
+    firefox.desktop.focus = "w2"  # no type_without_a11y
+    firefox.classify_focus = sequence(NOT_SENSITIVE, NOT_SENSITIVE, None)
+    text = text_of(act(firefox, [{"type": "b" * 45}]))
+    assert "A11Y_UNAVAILABLE" in text
+    assert len(firefox.keys.typed) == 20
+    gedit = World(tmp_path / "ge")  # type_without_a11y = true: the opt-in continues
+    gedit.classify_focus = sequence(NOT_SENSITIVE, NOT_SENSITIVE, None)
+    assert text_of(act(gedit, [{"type": "b" * 45}])).startswith("ok 1/1")
+    assert len(gedit.keys.typed) == 45
+
+
+def test_every_chunk_is_classified(world: World) -> None:
+    seen: list[int] = []
+    world.classify_focus = verdict_of(NOT_SENSITIVE, seen)
+    assert text_of(act(world, [{"type": "c" * 41}])).startswith("ok 1/1")
+    assert len(seen) == 1 + 3  # the gate plus chunks of 20, 20 and 1
 
 
 def test_phase3_navigation_keys_skip_the_classifier(world: World) -> None:
