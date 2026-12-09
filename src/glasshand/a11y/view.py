@@ -310,7 +310,21 @@ def _states_text(node: A11yNode) -> str:
 
 
 def _node_line(entry: _Entry, eid: str, suffix: str) -> str:
-    node = entry.node
+    return " " * (min(entry.depth, MAX_INDENT) + 1) + node_text(entry.node, eid, suffix)
+
+
+def shown_nodes(start: A11yNode, *, include_start: bool = False) -> list[A11yNode]:
+    """The nodes ``render`` would print for ``start``'s subtree (first page of every long list).
+
+    Used by ``a11y.diff`` so that a change line exists exactly for what a view can show.
+    """
+    entries = _project(start, include_start=include_start)
+    selected, _ = _select_paged(entries, 0)
+    return [entries[index].node for index in selected]
+
+
+def node_text(node: A11yNode, eid: str, suffix: str = "") -> str:
+    """One node as ``e12 txt* "name" [states] ="value"``, without indent (DESIGN.md §4)."""
     password = _is_password(node)
     if password and node.value is not None:
         # The tree reader never reads a password's content; fail closed if one ever arrives.
@@ -336,7 +350,7 @@ def _node_line(entry: _Entry, eid: str, suffix: str) -> str:
             value_limit = len(value) - over if len(value) - over >= _MIN_TEXT else 0
         else:
             name_limit = max(_MIN_TEXT, len(name) - over)
-    return " " * (min(entry.depth, MAX_INDENT) + 1) + line
+    return line
 
 
 def _notes(shown: int, total: int, needle: str, partial: bool) -> list[str]:

@@ -38,7 +38,7 @@ import logging
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -48,6 +48,7 @@ from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
 from glasshand.a11y import view as a11y_view
+from glasshand.a11y.diff import diff as a11y_diff
 from glasshand.a11y.element import Extents, on_screen, window_offset
 from glasshand.a11y.ids import ElementIds, ObjectRef
 from glasshand.a11y.sensitive import Classifier
@@ -69,7 +70,7 @@ from glasshand.security.policy import (
 )
 from glasshand.security.ratelimit import LimitKind, RateLimiter, check_batch_size
 from glasshand.security.ratelimit import Limits as RateLimits
-from glasshand.server.changes import Snapshot, Thumbnail, sanitize, summarize
+from glasshand.server.changes import NO_CHANGE, Snapshot, Thumbnail, sanitize, summarize
 from glasshand.server.schemas import TOOLS
 from glasshand.x11.capture import DEFAULT_MAX_SIDE, Screenshot
 from glasshand.x11.monitors import OFF_SCREEN, MonitorLayout
@@ -95,6 +96,8 @@ _BUTTONS: Final = {"left": 1, "middle": 2, "right": 3}
 _RETURN_MODES: Final = ("changes", "none", "view", "screenshot")
 _ELEMENT_ID_RE: Final = re.compile(r"e[1-9][0-9]{0,6}")
 _A11Y_DOWN: Final = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
+BEFORE_READ_CAP_S: Final = 2.0
+"""Longest the tree read before the first step may take: a slow app must not stall the batch."""
 """Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
 MAX_OFFSET: Final = 1_000_000
 MAX_UNTIL_CHARS: Final = 100
@@ -818,7 +821,7 @@ class App:
         if done and mode != "none":
             self._s.sleep(settle_ms / 1000)
         if batch.before is not None and done:
-            head += f" · {summarize(batch.before, self._snapshot(batch.monitor))}"
+            head += await self._changes_text(batch)
         if mode == "screenshot" and done:
             try:
                 self._s.limiter.acquire(LimitKind.SCREENSHOT)
@@ -832,6 +835,55 @@ class App:
             head += await self._append_view(content)
         content.insert(0, types.TextContent(text=head))
         return content, (None if error is None else error.code)
+
+    async def _changes_text(self, batch: "_Batch") -> str:
+        """The change text after the batch: the phase-2 summary, or the tree diff (§3.5).
+
+        With a usable before/after pair of the focused window the diff lines follow the first
+        line (the region part is dropped: the tree says more for fewer tokens); a window the
+        focus moved to is listed whole. Anything else keeps the phase-2 text.
+        """
+        assert batch.before is not None  # noqa: S101 - callers check; narrows the type
+        after = self._snapshot(batch.monitor)
+        summary = summarize(batch.before, after)
+        lines = await self._tree_changes(batch)
+        if not lines:
+            return f" · {summary}"
+        summary = summarize(batch.before, replace(after, thumbnail=None))
+        head = "" if summary == NO_CHANGE else f" · {summary}"
+        return head + "\n" + "\n".join(lines)
+
+    async def _tree_changes(self, batch: "_Batch") -> list[str]:
+        current = await self._read_focused_tree(self._s.config.limits.view_timeout_s)
+        if current is None:
+            return []
+        window, tree = current
+        base = None
+        if window.xid == batch.before_xid:
+            base = batch.before_tree
+            if base is None or base.partial or tree.partial:
+                return []
+        try:
+            return a11y_diff(base, tree, self._ids)
+        except GlasshandError:
+            _LOG.exception("tree diff failed")
+            return []
+
+    async def _read_focused_tree(self, timeout: float) -> tuple[WindowSnapshot, A11yTree] | None:
+        """The focused window's tree, or ``None`` if it is not readable (never raises)."""
+        read = self._s.read_tree
+        if read is None:
+            return None
+        try:
+            window = self._view_window(None)
+            title = self._s.desktop.title(window)
+            tree = await asyncio.wait_for(read(window, title or None), timeout)
+        except (GlasshandError, TimeoutError):
+            return None
+        if tree.root is None:
+            return None
+        self._frames[window.xid] = tree.root.ref
+        return window, tree
 
     async def _append_view(self, content: list[Any]) -> str:
         """Add the focused window's view to ``content``; the head note if it cannot be made."""
@@ -936,6 +988,8 @@ class _Batch:
         self._deadline = deadline
         self.done = 0
         self.before: Snapshot | None = None
+        self.before_tree: A11yTree | None = None
+        self.before_xid: int | None = None
         self.monitor = "m1"
 
     async def run(self) -> GlasshandError | None:
@@ -1007,6 +1061,7 @@ class _Batch:
             limiter.acquire(LimitKind.CLICK)
         if self._changes and self.before is None:
             self._start_changes()
+            await self._read_before_tree()
         # Gate 6: input.
         await self._input(step, gate)
 
@@ -1019,6 +1074,14 @@ class _Batch:
             monitor = primary.id if primary is not None else "m1"
         self.monitor = monitor
         self.before = self._app._snapshot(monitor)
+
+    async def _read_before_tree(self) -> None:
+        focus = self._s.desktop.focused()
+        self.before_xid = None if focus is None else focus.xid
+        timeout = min(self._s.config.limits.view_timeout_s, BEFORE_READ_CAP_S)
+        current = await self._app._read_focused_tree(timeout)
+        if current is not None:
+            self.before_tree = current[1]
 
     # -- gate 4 ------------------------------------------------------------------------
 

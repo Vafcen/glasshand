@@ -1844,3 +1844,185 @@ def test_frame_read_errors_other_than_gone_propagate(world: World, trees: FakeTr
 def test_view_of_an_unreadable_frame_has_no_nodes(world: World, trees: FakeTrees) -> None:
     trees.root = None
     assert text_of(view(world)).endswith("(accessibility tree not available)")
+
+
+# --------------------------------------------------------------------------------------------
+# act return "changes" from the tree (P3-07)
+# --------------------------------------------------------------------------------------------
+
+
+class SeqTrees(FakeTrees):
+    """Successive reads answer with successive trees (the last one repeats)."""
+
+    def __init__(self, *roots: A11yNode | None, partial: tuple[bool, ...] = ()) -> None:
+        super().__init__()
+        self.roots = list(roots)
+        self.partial = partial
+        self.reads = 0
+
+    async def read_tree(self, win: WindowSnapshot, title: str | None) -> A11yTree:
+        self.calls.append((win.id, title))
+        index = min(self.reads, len(self.roots) - 1)
+        part = self.partial[index] if index < len(self.partial) else False
+        self.reads += 1
+        return A11yTree(win.xid, (_APP, "/app"), self.roots[index], part, 4)
+
+
+def with_trees(world: World, fake: FakeTrees) -> None:
+    world.read_tree = fake.read_tree
+    world.read_extents = fake.read_extents
+
+
+def dialog_root() -> A11yNode:
+    return anode(
+        "dialog",
+        "Save As",
+        anode("entry", "Name", states=_BASE | {"editable"}, value="x", path="/dn"),
+        anode("push button", "Save", path="/ds"),
+        path="/dlg",
+    )
+
+
+def test_changes_are_the_tree_diff(world: World) -> None:
+    fake = SeqTrees(
+        anode("frame", "Keylog", anode("push button", "Old", path="/old"), path="/frame"),
+        anode(
+            "frame",
+            "Keylog",
+            anode("push button", "New", path="/new"),
+            path="/frame",
+        ),
+    )
+    with_trees(world, fake)
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert text_of(result).splitlines() == ["ok 1/1", '+ e2 btn "New"', "- e1"]
+    assert world.thumbs.calls == ["m1", "m1"]
+
+
+def test_changes_keep_the_focus_summary_without_the_region(world: World) -> None:
+    fake = SeqTrees(keylog_root(), anode("frame", "Keylog", path="/frame"))
+    with_trees(world, fake)
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert "region" not in text_of(result)
+    assert text_of(result).splitlines() == ["ok 1/1", "- e1", "- e2", "- e3"]
+
+
+def test_focus_move_lists_the_new_window_whole(world: World) -> None:
+    fake = SeqTrees(keylog_root(), dialog_root())
+    with_trees(world, fake)
+
+    def after_first_read() -> None:
+        if fake.reads >= 1:
+            world.desktop.focus = "w2"
+
+    world.desktop.on_windows = after_first_read
+    result = act(world, [{"focus": "w2"}], settle_ms=0)
+    assert text_of(result).splitlines() == [
+        'ok 1/1 · focus w2 firefox "Docs — Firefox"',
+        '+ e1 dlg "Save As"',
+        '+ e2 txt* "Name" ="x"',
+        '+ e3 btn "Save"',
+    ]
+
+
+def test_partial_before_falls_back_to_the_phase2_text(world: World) -> None:
+    fake = SeqTrees(keylog_root(), anode("frame", "Other", path="/frame"), partial=(True,))
+    with_trees(world, fake)
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert text_of(result) == "ok 1/1 · region 400,200 400x200"
+
+
+def test_partial_after_falls_back_to_the_phase2_text(world: World) -> None:
+    fake = SeqTrees(keylog_root(), anode("frame", "Other", path="/frame"), partial=(False, True))
+    with_trees(world, fake)
+    assert text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)).startswith("ok 1/1 · region")
+
+
+def test_unavailable_before_falls_back_even_if_after_reads(world: World) -> None:
+    fake = SeqTrees(keylog_root())
+    calls = {"n": 0}
+
+    async def flaky(win: WindowSnapshot, title: str | None) -> A11yTree:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise GlasshandError(ErrorCode.TIMEOUT, "slow")
+        return await fake.read_tree(win, title)
+
+    world.read_tree = flaky
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert text_of(result).startswith("ok 1/1 · region")
+
+
+def test_slow_reads_are_capped_and_fall_back(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = {"n": 0}
+
+    async def never(win: WindowSnapshot, title: str | None) -> A11yTree:
+        reads["n"] += 1
+        await asyncio.sleep(3600)
+        raise AssertionError
+
+    monkeypatch.setattr(appmod, "BEFORE_READ_CAP_S", 0.05)
+    world.config = Config(
+        apps=(GEDIT, FIREFOX),
+        policy=Policy(extra_forbidden_chords=("ctrl+q",)),
+        limits=Limits(view_timeout_s=0.1),
+    )
+    world.read_tree = never
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert text_of(result) == "ok 1/1 · region 400,200 400x200"
+    assert reads["n"] == 2
+
+
+def test_no_tree_reader_keeps_the_phase2_text(world: World) -> None:
+    assert (
+        text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)) == "ok 1/1 · region 400,200 400x200"
+    )
+
+
+def test_unshown_window_or_empty_tree_keeps_the_phase2_text(world: World) -> None:
+    fake = SeqTrees(None)
+    with_trees(world, fake)
+    assert text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)).startswith("ok 1/1 · region")
+
+
+def test_nothing_changed_in_the_tree_keeps_the_phase2_text(world: World) -> None:
+    fake = SeqTrees(keylog_root())
+    with_trees(world, fake)
+    assert text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)).startswith("ok 1/1 · region")
+
+
+def test_diff_without_other_change_has_no_summary_part(world: World) -> None:
+    world.thumbs.error = RuntimeError("no capture")
+    fake = SeqTrees(anode("frame", "K", path="/frame"), keylog_root())
+    with_trees(world, fake)
+    result = act(world, [{"key": "ctrl+s"}], settle_ms=0)
+    assert text_of(result).splitlines()[0] == "ok 1/1"
+
+
+def test_error_mid_batch_keeps_the_error_line_and_the_changes(world: World) -> None:
+    fake = SeqTrees(anode("frame", "K", path="/frame"), keylog_root())
+    with_trees(world, fake)
+    result = act(world, [{"key": "ctrl+s"}, {"key": "ctrl+q"}], settle_ms=0)
+    assert result.is_error
+    lines = text_of(result).splitlines()
+    assert lines[0].startswith("error STEP 2/2")
+    assert lines[1].startswith("+ e1 txt*")
+
+
+def test_other_return_modes_never_read_the_before_tree(world: World) -> None:
+    fake = SeqTrees(keylog_root())
+    with_trees(world, fake)
+    act(world, [{"key": "ctrl+s"}], **{"return": "none"})
+    assert fake.reads == 0
+
+
+def test_a_diff_that_cannot_be_rendered_keeps_the_phase2_text(world: World) -> None:
+    leaky = anode(
+        "frame",
+        "K",
+        anode("password text", "Password", states=_BASE | {"editable"}, value="x", path="/pw"),
+        path="/frame",
+    )
+    fake = SeqTrees(anode("frame", "K", path="/frame"), leaky)
+    with_trees(world, fake)
+    assert text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)).startswith("ok 1/1 · region")
