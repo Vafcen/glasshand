@@ -18,6 +18,9 @@ pytestmark = pytest.mark.integration
 SETXKBMAP_TIMEOUT_S = 15
 ASCII = "".join(chr(code) for code in range(0x20, 0x7F)) + "\n\t"
 ES_EXTRA = "ñÑçÇ¿¡€@ºª·"
+# On the es layout ^ and ` are dead keys (dead_circumflex, dead_grave): no single stroke
+# produces them, so the planner must reject them rather than guess a combination.
+ES_DEAD = "^`"
 UNMAPPABLE = "😀漢字"
 
 
@@ -51,7 +54,10 @@ def test_es_layout_maps_latin1_and_altgr(x_display: str, conn: XConnection) -> N
     _setxkbmap(x_display, "es")
     keymap = Keymap(conn.keyboard_mapping())
     assert keymap.level3_keycode is not None
-    assert len(keymap.plan(ASCII + ES_EXTRA)) == len(ASCII + ES_EXTRA)
+    typeable = "".join(ch for ch in ASCII if ch not in ES_DEAD) + ES_EXTRA
+    assert len(keymap.plan(typeable)) == len(typeable)
+    for char in ES_DEAD:
+        assert keymap.stroke_for(char) is None
     at = keymap.stroke_for("@")
     assert at is not None
     assert at.level3
