@@ -16,6 +16,7 @@ from tests.integration.gtk_apps import GtkApp
 
 from glasshand.a11y.bus import A11yBus
 from glasshand.a11y.tree import DEFAULT_MAX_NODES, A11yNode, A11yTree, read_tree
+from glasshand.security.policy import is_sensitive_label
 from glasshand.x11.connection import XConnection
 from glasshand.x11.monitors import MonitorLayout
 from glasshand.x11.windows import WindowSnapshot, WindowTracker
@@ -95,7 +96,7 @@ async def diagnose(bus: SpyBus, window: WindowSnapshot) -> str:
                 continue
             kids = await bus.call(app.bus_name, app.path, ACCESSIBLE, "GetChildren")
             for dest, path in kids[0]:
-                role = (await bus.call(dest, path, ACCESSIBLE, "GetRoleName"))[0]
+                role = (await bus.call(dest, path, ACCESSIBLE, "GetRole"))[0]
                 name = await bus.call(dest, path, PROPERTIES, "Get", "ss", [ACCESSIBLE, "Name"])
                 rect = await bus.call(dest, path, COMPONENT, "GetExtents", "u", [0])
                 lines.append(f"  child {path}: role={role!r} name={name[0]!r} extents={rect}")
@@ -156,9 +157,13 @@ def test_keylog_apps_are_read_fully(
     dump = "\n".join(
         f"  {n.role!r} {n.name!r} states={sorted(n.states)} kids={n.child_count}" for n in nodes
     )
-    # GTK4's PasswordEntry is a named container whose inner, unnamed text node carries the
-    # password role; GTK3's entry is both. Every password node must be found and left unread.
-    secrets = [n for n in nodes if n.role == "password text" or "password" in n.states]
+    # Every password-like node (by role, state or label: GTK4 may expose its PasswordEntry as a
+    # plain text box named "Password") must be found and left unread.
+    secrets = [
+        n
+        for n in nodes
+        if n.role == "password text" or "password" in n.states or is_sensitive_label(n.name)
+    ]
     assert secrets, f"no password node in the tree:\n{dump}"
     assert all(n.value is None for n in secrets)
     save = by_name.get("Save") or pytest.fail(f"no Save button:\n{dump}")

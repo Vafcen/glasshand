@@ -137,8 +137,8 @@ class FakeBus:
         node = self.nodes.get(path)
         if node is None:
             raise GlasshandError(ErrorCode.STALE_ID, "gone")
-        if member == "GetRoleName":
-            return [node.role]
+        if member == "GetRole":
+            return [role_number(node.role) if node.role in tree_module._ROLE_NAMES else 9999]
         if member == "GetState":
             return [state_words(node.states)]
         if member == "GetInterfaces":
@@ -257,6 +257,10 @@ def find(node: A11yNode, name: str) -> A11yNode:
         except LookupError:
             continue
     raise LookupError(name)
+
+
+def walk(node: A11yNode) -> list[A11yNode]:
+    return [node, *(n for child in node.children for n in walk(child))]
 
 
 def names(node: A11yNode) -> list[str]:
@@ -388,7 +392,7 @@ def test_frozen_app_gives_partial_within_budget() -> None:
 
 def test_timeout_error_from_the_bus_stops_the_read() -> None:
     bus = FakeBus(keylog(), cache=False)
-    bus.fail[("/btn", "GetRoleName")] = err(ErrorCode.TIMEOUT)
+    bus.fail[("/btn", "GetRole")] = err(ErrorCode.TIMEOUT)
     result = read(bus)
     assert result.partial and result.root is not None
     assert result.node_count < 8
@@ -649,6 +653,31 @@ def test_cache_missing_a_listed_child_falls_back_to_the_walk() -> None:
     assert bus.members("GetAll")
 
 
+@pytest.mark.parametrize("cache", [True, False], ids=["cache", "walk"])
+@pytest.mark.parametrize(("field", "label"), [("name", "Password"), ("desc", "Your PIN code")])
+def test_a_secret_label_blocks_text_reads_even_without_the_password_role(
+    cache: bool, field: str, label: str
+) -> None:
+    """GTK4 exposed its PasswordEntry as a plain text box named "Password"."""
+    nodes = keylog()
+    nodes["/pw"].role = "text"
+    setattr(nodes["/pw"], field, label)
+    nodes["/pw"].states = {"showing", "enabled", "editable", "focused"}
+    bus = FakeBus(nodes, cache=cache)
+    root = read(bus).root or pytest.fail("no root")
+    assert not any(c[1] == "/pw" and c[3] in {"GetText", "Get"} for c in bus.calls)
+    pw = next(n for n in walk(root) if n.ref == (BUS, "/pw"))
+    assert pw.value is None
+
+
+@pytest.mark.parametrize("reply", [[], ["frame"]])
+def test_odd_role_replies_are_unknown(reply: list[Any]) -> None:
+    bus = FakeBus(keylog(), cache=False)
+    bus.replies[("/btn", "GetRole")] = reply
+    root = read(bus).root or pytest.fail("no root")
+    assert next(n for n in walk(root) if n.ref == (BUS, "/btn")).role == "unknown"
+
+
 def test_unknown_role_numbers_are_unknown() -> None:
     bus = FakeBus(keylog())
     items = bus.items()
@@ -759,5 +788,5 @@ def test_helpers_tolerate_odd_values() -> None:
 
 def test_a_child_whose_role_cannot_be_read_is_not_a_frame() -> None:
     bus = two_frames()
-    bus.fail[("/g", "GetRoleName")] = err(ErrorCode.STALE_ID)
+    bus.fail[("/g", "GetRole")] = err(ErrorCode.STALE_ID)
     assert (read(bus).root or pytest.fail("no root")).ref == (BUS, "/f")

@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from glasshand.a11y.bus import AppRef
 from glasshand.a11y.ids import ObjectRef
 from glasshand.errors import ErrorCode, GlasshandError
+from glasshand.security.policy import is_sensitive_label
 from glasshand.x11.connection import Geometry
 from glasshand.x11.windows import WindowSnapshot
 
@@ -66,7 +67,7 @@ _DAEMON = "org.freedesktop.DBus"
 _DAEMON_PATH = "/org/freedesktop/DBus"
 _SCREEN_COORDS = 0
 
-# AT-SPI Role enum order (atspi-constants.h), names as GetRoleName spells them.
+# AT-SPI Role enum order (atspi-constants.h), with libatspi's role names.
 _ROLE_NAMES: tuple[str, ...] = (
     "invalid", "accelerator label", "alert", "animation", "arrow", "calendar", "canvas",
     "check box", "check menu item", "color chooser", "column header", "combo box",
@@ -310,7 +311,7 @@ async def _probe_frame(
 ) -> tuple[ObjectRef, bool, tuple[int, int, int, int] | None]:
     """``(ref, is a frame-like top level, its screen extents when readable)``."""
     try:
-        role = _text(await reader.call(ref[0], ref[1], _ACCESSIBLE, "GetRoleName")).lower()
+        role = await _read_role(reader, ref)
     except (_OutOfBudget, GlasshandError):
         return ref, False, None
     if role not in _FRAME_ROLES:
@@ -514,7 +515,7 @@ async def _read_node(reader: _Reader, ref: ObjectRef, frame: ObjectRef) -> _Raw 
     """One node via per-node calls; ``None`` when it is gone or the budget ran out."""
     dest, path = ref
     try:
-        role = _text(await reader.call(dest, path, _ACCESSIBLE, "GetRoleName")).lower()
+        role = await _read_role(reader, ref)
         states = _decode_states((await reader.call(dest, path, _ACCESSIBLE, "GetState"))[0])
         ifaces = _short_interfaces((await reader.call(dest, path, _ACCESSIBLE, "GetInterfaces"))[0])
         props = (await reader.call(dest, path, _PROPERTIES, "GetAll", "s", [_ACCESSIBLE]))[0]
@@ -547,6 +548,8 @@ async def _enrich(reader: _Reader, raw: _Raw) -> None:
             raw.extents = await _read_extents(reader, raw.ref)
     if _PASSWORD in (raw.role, *raw.states):
         return
+    if is_sensitive_label(raw.name) or is_sensitive_label(raw.description):
+        return  # defence in depth: a secret field that does not say so by role (GTK4 did not)
     if _EDITABLE not in raw.states and _FOCUSED not in raw.states:
         return
     try:
@@ -608,6 +611,17 @@ def _as_ref(item: Any) -> ObjectRef | None:
     ):
         return (item[0], item[1])
     return None
+
+
+async def _read_role(reader: _Reader, ref: ObjectRef) -> str:
+    """The AT-SPI role by number, mapped through the same table as the cache.
+
+    ``GetRoleName`` is not used: GTK4 answers it with its own role names ("text box",
+    "generic"), so the password role would never be recognised by name.
+    """
+    body = await reader.call(ref[0], ref[1], _ACCESSIBLE, "GetRole")
+    number = body[0] if body else None
+    return _role_name(number) if isinstance(number, int) else "unknown"
 
 
 def _role_name(number: int) -> str:
