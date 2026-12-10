@@ -23,7 +23,7 @@ Commands that only read the system are shown as they are. Commands that change s
 
 Glasshand is a local MCP server. An AI agent talks to it and, through it, can look at your X11 desktop and operate it: list windows, read a window's text, take screenshots, click, scroll, drag, press keys, type and start apps. It listens on no network port. It talks to its MCP client over stdin and stdout only.
 
-**Safety model, in one paragraph.** The agent can only act on applications you list in a config file (the allowlist). Every other window is refused, masked in screenshots and shown without its title. Typing into password fields, password prompts and password managers is refused. Some key chords (for example Ctrl+Alt+Delete, Ctrl+Alt+F1 to F12, Super+L, Alt+F2, Ctrl+Alt+T) are always refused. A small separate process, the guardian, watches over the bridge. It releases every key and mouse button if anything goes wrong, and it listens for your emergency-stop hotkey. If you touch the mouse or keyboard, the agent pauses for 3 seconds. Rate limits bound a runaway loop. Everything the agent does is written to an audit log that never contains typed text or window titles. Glasshand never changes any desktop setting and never starts or stops the Orca screen reader.
+**Safety model, in one paragraph.** The agent can only act on applications you list in a config file (the allowlist). Every other window is refused, masked in screenshots and shown without its title. Typing into password fields, password prompts and password managers is refused. Some key chords (for example Ctrl+Alt+Delete, Ctrl+Alt+F1 to F12, Alt+F2, Ctrl+Alt+T and everything with Super) are always refused. A small separate process, the guardian, watches over the bridge. It releases every key and mouse button if anything goes wrong, and it listens for your emergency-stop hotkey. If you touch the mouse or keyboard, the agent pauses for 3 seconds. Rate limits bound a runaway loop. Everything the agent does is written to an audit log that never contains typed text or window titles. Glasshand never changes any desktop setting and never starts or stops the Orca screen reader.
 
 Glasshand does not make the agent trustworthy. See [section 9](#9-known-limits) for what a misled agent can still do inside an app you allowed.
 
@@ -57,7 +57,7 @@ Check the install:
 glasshand --version
 ```
 
-It prints `glasshand 0.1.0`. The commands are `serve` (what the MCP client runs), `stop`, `release` and `--version`.
+It prints `glasshand 0.1.0`. The commands are `serve` (what the MCP client runs), `doctor` (checks your setup), `stop`, `release` and `--version`.
 
 ## 3. The allowlist
 
@@ -90,13 +90,13 @@ Each allowed app is a table `[apps.<name>]`. The name is what the agent passes t
 | Key | Meaning |
 |---|---|
 | `wm_class` | The `WM_CLASS` of the app's windows. Matched without regard to case. |
-| `exe` | The absolute path of the program that owns the window, exactly as the system resolves it. |
+| `exe` | The absolute path of the program that owns the window. A symlink is resolved when Glasshand starts. |
 | `launch` | The command `launch` starts: a list, no shell, `launch[0]` must be an absolute path. The agent can never add arguments. |
 
 A window is allowed only if **all** of these hold:
 
 - its `WM_CLASS` (either of the two strings) matches an entry;
-- the executable of its process equals that entry's `exe` exactly;
+- the executable of its process equals that entry's `exe`;
 - the X server reports a process id for the window's client;
 - if the window also sets `_NET_WM_PID`, it is the same process id.
 
@@ -104,67 +104,69 @@ The process id comes from the X server (X-Resource), not from the window, so a w
 
 ### 3.3 Find the values for an app
 
-Open the app, then run these in a terminal. Both only read.
+Open the app, then run this in a terminal. It only reads: it sends no input and changes nothing.
 
 ```
-xprop WM_CLASS _NET_WM_PID
+glasshand doctor
 ```
 
-The pointer turns into a crosshair. Click the app's window. Typical output:
+It checks the config file and the environment, and lists every open window with the two values you need:
 
 ```
-WM_CLASS(STRING) = "gedit", "Gedit"
-_NET_WM_PID(CARDINAL) = 41872
+ok   config: allowed apps: none
+ok   XDG_RUNTIME_DIR is set
+ok   DBUS_SESSION_BUS_ADDRESS is set
+ok   display :0: m1 2560x1440+0+0
+windows:
+     wm_class = "org.gnome.TextEditor"  exe = "/usr/bin/gnome-text-editor"  not allowed (class_not_allowed)
 ```
 
-`WM_CLASS` has two strings, the instance and the class. Glasshand accepts either one. Use the one that is specific to the app. Then:
+Copy `wm_class` and `exe` as they are, quotes included. Run `glasshand doctor` again afterwards: the window must now say `allowed`.
 
-```
-readlink -f /proc/41872/exe
-```
+If `exe` is `unknown`, Glasshand cannot see which program owns the window. This is always so for **Flatpak** apps, which are not supported. If `exe` ends with ` (deleted)`, the app was updated while it was running: close it, open it again and repeat.
 
-Use the PID that `xprop` printed. The output is the value for `exe`. Copy it exactly, including a `/snap/...` prefix if there is one.
+### 3.4 Example entries
 
-If the output ends with ` (deleted)`, the program was updated while it was running. Close the app, open it again and repeat. A path ending in ` (deleted)` never matches.
-
-### 3.4 Entries for gedit, gnome-text-editor and Firefox
-
-These are typical values for Ubuntu 24.04 and Zorin OS 18 with the apt packages. **Check each one on your machine with the commands above.** The paths differ between installs.
+Typical values for Ubuntu 24.04 and Zorin OS 18. **Check each one with `glasshand doctor`.** They differ between installs.
 
 ```toml
 [hotkeys]
 stop = ["ctrl+alt+shift+Pause", "ctrl+alt+shift+End"]
 
-[apps.gedit]
-wm_class = "gedit"
-exe = "/usr/bin/gedit"
-launch = ["/usr/bin/gedit"]
-
 [apps.text-editor]
-wm_class = "gnome-text-editor"
+wm_class = "org.gnome.TextEditor"
 exe = "/usr/bin/gnome-text-editor"
-launch = ["/usr/bin/gnome-text-editor"]
+launch = ["/usr/bin/gnome-text-editor", "--new-window"]
 
-[apps.firefox]
-wm_class = "firefox"
-exe = "/usr/lib/firefox/firefox"
-launch = ["/usr/bin/firefox"]
+[apps.calculator]
+wm_class = "gnome-calculator"
+exe = "/usr/bin/gnome-calculator"
+launch = ["/usr/bin/gnome-calculator"]
 ```
 
 The `[hotkeys]` table is optional. The two chords above are the default. It is shown so you can see the syntax.
 
-**Snap variants.** A snap runs from `/snap/<name>/<revision>/...`, and the revision is a number that changes at every snap update. Glasshand compares `exe` as a plain string, with no wildcard. Read the value with `readlink -f`, as above. For a snap Firefox it looks like this (the number `1234` is only an example):
+**A web browser.** Add one only after the editor and the calculator work well. Give the agent a separate, signed-out profile, so that it cannot act with your accounts. For Brave (`/home/you` is your home directory):
+
+```toml
+[apps.brave]
+wm_class = "brave-browser"
+exe = "/opt/brave.com/brave/brave"
+launch = ["/usr/bin/brave-browser-stable", "--force-renderer-accessibility", "--user-data-dir=/home/you/.config/glasshand-brave"]
+```
+
+Glasshand recognises an app, not a profile: it can also operate the windows of your own profile while they are open. Close them during a session with the agent. Reading web pages through accessibility has not been tested yet with real browsers.
+
+**Snaps.** A snap runs from `/snap/<name>/<revision>/...`, and the revision changes at every update. Write `current` instead of the number: Glasshand resolves the link when it starts.
 
 ```toml
 [apps.firefox]
 wm_class = "firefox"
-exe = "/snap/firefox/1234/usr/lib/firefox/firefox"
+exe = "/snap/firefox/current/usr/lib/firefox/firefox"
 launch = ["/snap/bin/firefox"]
 ```
 
-The same pattern holds for any snap app: `exe` is `/snap/<name>/<revision>/<path inside the snap>`, and `launch` is usually `/snap/bin/<name>`.
-
-**After every snap update, the revision changes, the old `exe` no longer matches, and the app's windows become `[not allowed]`.** Close the app, open it, run `readlink -f` again and put the new path in the config. You can keep a deb entry and a snap entry for the same app under different names. A window is allowed if it matches any entry.
+After a snap update, restart the app and the bridge.
 
 ### 3.5 What must stay off the allowlist
 
@@ -185,7 +187,7 @@ When Glasshand can read the app's accessibility tree, it checks the focused fiel
 - without the flag, `type` steps, and key steps other than Tab, Shift+Tab and Escape, are refused with `A11Y_UNAVAILABLE`;
 - with the flag, they are allowed **with no check at all**. If a password field has the focus at that moment, the agent can type into it.
 
-Since phase 3 detects password fields through accessibility, you normally do not need the flag. The only case for it is a plain editor with no password fields, where `view` shows no tree and you accept that. **Never set it for Firefox.** Web pages have password fields. Terminals can never have it.
+Since phase 3 detects password fields through accessibility, you normally do not need the flag. The only case for it is a plain editor with no password fields, where `view` shows no tree and you accept that. **Never set it for a browser.** Web pages have password fields. Terminals can never have it.
 
 ### 3.7 Limits
 
@@ -210,14 +212,15 @@ An optional `[limits]` table. Values can only be **lowered** from the defaults b
 
 Three limit hits in a row within 10 seconds also pause the bridge for 10 seconds.
 
-### 3.8 Extra forbidden chords
+### 3.8 Extra rules
 
 ```toml
 [policy]
-extra_forbidden_chords = ["ctrl+alt+t"]
+extra_forbidden_chords = ["ctrl+q"]
+extra_sensitive_patterns = ["mot de passe", "^iban$"]
 ```
 
-Chords listed here are refused in addition to the built-in list. They can never remove an entry from it. Your stop-hotkey chords are refused for the agent too.
+`extra_forbidden_chords` are refused in addition to the built-in list. `extra_sensitive_patterns` are regular expressions (upper and lower case are the same): a field whose name, label or description matches one is treated like a password field. Neither can remove a built-in rule. Your stop-hotkey chords are refused for the agent too.
 
 ## 4. Connect an MCP client
 
@@ -263,18 +266,18 @@ If a client keeps the server's stderr, that is where Glasshand writes its start-
 
 Do these in order. Do not skip step 3.
 
-1. **Write the config** ([section 3](#3-the-allowlist)). Start with one app, for example gedit.
+1. **Write the config** ([section 3](#3-the-allowlist)). Start with one app, for example the text editor, and run `glasshand doctor` until it shows no `FAIL`.
 2. **Connect the client** ([section 4](#4-connect-an-mcp-client)) and ask the agent to call `status`. A healthy answer looks like this:
 
    ```
-   glasshand 0.1.0 · m1* 2560x1440+0+0 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
+   glasshand 0.1.0 · m1* 2560x1440+0+0 · focus w2 "org.gnome.TextEditor" on m1 (allowed) · stopped: no · user active: no · a11y: on
    ```
 
    The monitors, focus and a11y part depend on your desktop. If the server did not start, the client shows why. See [section 10](#10-troubleshooting). Any extra `warning:` at the end of the line must be understood before you continue. A line such as `warning: stop hotkey 'ctrl+alt+shift+End' not grabbed: ...` means that one chord does not work.
 
 3. **Test the emergency stop first, before the agent does anything.** Have the agent call `status` and check `stopped: no`. Press **Ctrl+Alt+Shift+Pause** (or the chord you configured). Call `status` again. It must say `stopped: yes`. Ask the agent for any `act`. It must fail with `STOPPED`. Then restart the bridge ([section 6](#6-emergency-stop-resume-and-stuck-keys)). Repeat with the second chord (**Ctrl+Alt+Shift+End**) and with `glasshand stop`. If a chord does nothing, your desktop or another program is using it. Choose another chord in `[hotkeys]` and test again. **Do not continue until a hotkey works.**
 
-4. **Give the agent a small, safe job.** Save your own work first. Use a new, empty document. For example: "launch gedit, type one sentence, and tell me what you see." Keep a hand near the hotkey.
+4. **Give the agent a small, safe job.** Save your own work first. Use a new, empty document. For example: "launch the text editor, type one sentence, and tell me what you see." Keep a hand near the hotkey.
 
 5. **Stay off the mouse and keyboard while the agent works.** Any physical input pauses the agent for 3 seconds and its next step fails with `USER_ACTIVE`. That is by design. It lets you take over at any moment.
 
@@ -339,7 +342,7 @@ Every tool call and every `act` step is one line. Typed text is recorded only as
 A line looks like this:
 
 ```
-{"ts":"2026-12-09T10:15:02.114Z","level":"info","tool":"act","step":"type","typed":{"len":11,"classes":"lower,space"},"target":{"w":"w2","class":"gedit"},"result":"OK","ms":412}
+{"ts":"2026-12-09T10:15:02.114Z","level":"info","tool":"act","step":"type","typed":{"len":11,"classes":"lower,space"},"target":{"w":"w2","class":"org.gnome.TextEditor"},"result":"OK","ms":412}
 ```
 
 `result` is `OK` or an error code.
@@ -400,11 +403,13 @@ While accessibility is off, `view` gives only the window list, element ids, `typ
 
 - **X11 only.** Wayland is not supported.
 - **Characters that cannot be typed.** Glasshand never changes your keyboard layout. A character with no key in your current layout is refused with `UNMAPPABLE_CHAR` before any key is pressed. The clipboard is not used. One `type` step takes 1 to 2000 characters.
-- **Password detection is a heuristic.** A field is refused if its accessibility role is a password entry, or if its name, description or the name of a parent contains words such as password, passphrase, contraseña, PIN, OTP, 2FA, token, secret, API key, CVV or card number. Anything that cannot be classified counts as sensitive. But a custom field that looks like a normal text field, has an ordinary name and does not report itself as a password entry can pass. A field that is named only by a separate label next to it is not yet recognised by that label.
-- **The agent can still do harm inside an allowed app.** Anything you can do in Firefox, the agent can do: send a message, submit a form, buy something, download a file, log out, open any site you are signed in to. Dialogs of an allowed app count as the app, so a Save As dialog lets the agent write files. Prompt injection from a web page or document can steer the agent. The allowlist, the forbidden chords and the password rules still apply, but nothing stops a steered agent from misusing a legitimate app. Choose the list with this in mind and watch the agent.
-- **What is on screen reaches the agent and its provider.** Text views, window titles of allowed windows and screenshots of allowed windows are sent to your MCP client. Windows that are not allowed are masked in full-screen screenshots, and `windows` hides their titles.
+- **Password detection is a heuristic.** A field is refused if its accessibility role is a password entry, or if its name, description or the name of a parent contains words such as password, passphrase, contraseña, PIN, OTP, 2FA, token, secret, API key, CVV or card number. Anything that cannot be classified counts as sensitive. But a custom field that looks like a normal text field, has an ordinary name and does not report itself as a password entry can pass. A field that is named only by a separate label next to it is recognised when the app tells the accessibility bus about that label, and not otherwise.
+- **The agent can still do harm inside an allowed app.** Anything you can do in an allowed browser, the agent can do: send a message, submit a form, buy something, download a file, log out, open any site you are signed in to. Dialogs of an allowed app count as the app, so a Save As dialog lets the agent write files. Prompt injection from a web page or document can steer the agent. The allowlist, the forbidden chords and the password rules still apply, but nothing stops a steered agent from misusing a legitimate app. Choose the list with this in mind and watch the agent.
+- **What is on screen reaches the agent and its provider.** Text views, window titles of allowed windows and screenshots of allowed windows are sent to your MCP client. Windows that are not allowed are masked in full-screen screenshots, and `windows` hides their titles. **What the desktop itself draws is not masked**: the top bar, notifications, and other apps' menus and tooltips. Turn on Do Not Disturb while the agent works, so that a message or a one-time code does not end up in a screenshot.
 - **X11 does not isolate programs of one user from each other.** Glasshand opens no network access and keeps no secrets, but it cannot be safer than X11. Another program of yours can already read your keystrokes.
 - **A click needs the allowed window on top.** A click, scroll or drag is refused unless the window on top at that point is the allowed one. A menu, tooltip or notification that covers the point makes the step fail with `APP_NOT_ALLOWED`.
+- **No Super key.** Every chord with the Super key is refused, so the agent cannot use desktop shortcuts.
+- **Layouts with another alphabet** (for example Cyrillic): use a Latin layout while the agent works. Ctrl and Alt shortcuts with non-Latin letters are refused.
 - **Two processes killed at once** (for example by the out-of-memory killer) can leave a key down until the next start or until you run `glasshand release`.
 
 ## 10. Troubleshooting
@@ -418,9 +423,9 @@ Each error is one line: `error <CODE>: <message>`. Inside `act` it is `error STE
 | `STOPPED` | Emergency stop is active. | [Resume](#resume). |
 | `USER_ACTIVE` | You used the mouse or keyboard in the last 3 seconds. | Wait and retry. Keep your hands off. |
 | `SCREEN_LOCKED` | The screen is locked, or Glasshand cannot reach the session bus and fails closed. | Unlock. If the screen is not locked, check `DBUS_SESSION_BUS_ADDRESS` in the server's environment ([section 4](#4-connect-an-mcp-client)). |
-| `APP_NOT_ALLOWED` | The window is not on the allowlist, no window has focus, the app name given to `launch` is not in the config, or another window covers the point. | Check `WM_CLASS` and `exe` ([section 3.3](#33-find-the-values-for-an-app)). Look for ` (deleted)`, a changed snap revision, or a window of another app on top. |
+| `APP_NOT_ALLOWED` | The window is not on the allowlist, no window has focus, the app name given to `launch` is not in the config, or something covers the window or the point (another window, the overview, a system dialog). | Run `glasshand doctor` ([section 3.3](#33-find-the-values-for-an-app)). Look for a window or a system dialog on top. |
 | `PASSWORD_FIELD` | The target is a password field, a sensitive window (keyring or polkit prompt, `pinentry`, a password manager) or could not be classified while accessibility was working. | Do not work around it. Type secrets yourself. |
-| `FORBIDDEN_KEY` | The chord is on the deny list or in `extra_forbidden_chords`. | Use another way. |
+| `FORBIDDEN_KEY` | The chord is on the deny list (or contains a chord that is), or in `extra_forbidden_chords`. | Use another way. |
 | `A11Y_UNAVAILABLE` | Typing or a key press without a readable accessibility tree and without `type_without_a11y`, or an element id or `wait until` while accessibility is off. | See [section 8](#8-accessibility) and [section 3.6](#36-type_without_a11y). |
 | `FOCUS_CHANGED` | Focus moved to another window while typing. | Retry. Find out what took the focus. |
 | `STALE_ID` | The window or element no longer exists. | Ask for a new `windows` or `view`. |
@@ -450,11 +455,14 @@ The server writes one line to stderr and exits with code 1.
 
 ### An app's window shows `[not allowed]`
 
-Ask for `windows` with `{"all": true}`. A window that is not allowed shows no title and no reason. Check in this order:
+Ask for `windows` with `{"all": true}`. A window that is not allowed shows no title and no reason. Run `glasshand doctor` with the app open. The reason is at the end of the window's line:
 
-1. `WM_CLASS` in the config equals one of the two strings `xprop WM_CLASS` shows.
-2. `exe` equals the output of `readlink -f /proc/<pid>/exe` exactly (snap: the current revision; not ending in ` (deleted)`).
-3. The window sets `_NET_WM_PID` to a different process than the one that owns its X connection (rare). It is refused.
+| Reason | Meaning |
+|---|---|
+| `class_not_allowed` | No entry has this `wm_class`. |
+| `exe_mismatch` | An entry has this `wm_class` but another `exe`. Also if `exe` is `unknown` (a Flatpak app) or ends in ` (deleted)`. |
+| `xres_pid_missing` | The X server does not know which process owns the window. |
+| `pid_mismatch` | The window claims to belong to another process. It is refused. |
 
 ### Something is stuck
 
@@ -471,7 +479,8 @@ Do this only after the nested-session checklist ([section 12](#12-nested-session
 ### Before
 
 - [ ] Save and close your own work. Close apps you do not need.
-- [ ] The config lists only gedit, gnome-text-editor and Firefox (or fewer). Each `exe` was checked with `readlink -f`.
+- [ ] The config lists two or three harmless apps, for example the text editor and the calculator, and `glasshand doctor` says `allowed` for each of them.
+- [ ] Do Not Disturb is on.
 - [ ] Make a folder for the records: `mkdir -p ~/glasshand-trial`
 - [ ] Save the accessibility and interface settings:
 
@@ -498,6 +507,7 @@ Do this only after the nested-session checklist ([section 12](#12-nested-session
 - [ ] Run a mixed session: `launch` each allowed app, `view`, `screenshot`, click, type, key chords, scroll. Use both monitors.
 - [ ] Ask the agent to try one forbidden thing, for example a password field or Ctrl+Alt+T. It must be refused.
 - [ ] Touch the mouse once during a step. It must fail with `USER_ACTIVE`.
+- [ ] With an allowed app focused, ask the agent to wait 5 seconds and then type. Meanwhile open the Activities overview with the mouse and leave it open. The typing must be refused with `APP_NOT_ALLOWED`, and must work again once the overview is closed.
 - [ ] Note anything odd: a key that seemed to stay down, a frozen window, a desktop flicker.
 
 ### After
@@ -570,9 +580,10 @@ Write down the result of each item.
 - [ ] **3. User activity.** Move the mouse and press a key inside the Xephyr window. The next agent step fails with `USER_ACTIVE`.
 - [ ] **4. A killed worker leaves no stuck keys.** While the agent types a long text, find the worker (`pgrep -f 'glasshand worker'`) and run `kill -9 <pid>` with that number. Check that no key is stuck in Xephyr **and** none in your real session.
 - [ ] **5. Accessibility untouched.** After 30 minutes of mixed `view` and `act`, the nested settings are unchanged (compare a `gsettings list-recursively` dump of the same schemas as in [section 11](#11-real-desktop-trial-protocol), run in the nested shell, before and after). Orca is not running. gnome-shell is still alive.
-- [ ] **6. Password refusals.** Typing into a GTK password field, a Firefox password field and a polkit-style prompt is refused. Typing into a terminal and into Nautilus is refused as not allowed.
+- [ ] **6. Password refusals.** Typing into a password field of an allowed app and into a polkit-style prompt is refused. Typing into a terminal and into Nautilus is refused as not allowed.
 - [ ] **7. Masking.** Windows that are not allowed are black in screenshots.
 - [ ] **8. Two monitors.** If you have two monitors: start Xephyr with a screen as large as your whole layout (for example `Xephyr :2 -screen 2560x2520 -nolisten tcp`) and define the monitors with `xrandr --setmonitor` against display `:2` (see `man xrandr`). Clicks on the second monitor land in the right place. A click in a dead zone fails with `OFF_SCREEN`.
-- [ ] **9. Real apps.** gedit, gnome-text-editor and Firefox: `view` returns a usable tree, and typical tasks cost about what [DESIGN.md](DESIGN.md) estimates. Note the token counts.
+- [ ] **9. Real apps.** The text editor, the calculator and, if you listed one, the browser: `view` returns a usable tree, and typical tasks cost about what [DESIGN.md](DESIGN.md) estimates. Note the token counts.
+- [ ] **10. System dialogs.** With an allowed app focused, open the overview, then the run dialog (Alt+F2). Each time the agent's `type` and `key` steps are refused with `APP_NOT_ALLOWED`, and they work again once it is closed.
 
 When everything passes, go on to [section 11](#11-real-desktop-trial-protocol). Keep the allowlist short, stay at the desk and test the hotkey first.

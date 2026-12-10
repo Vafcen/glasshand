@@ -40,6 +40,7 @@ Alternative rejected: a single process with `try/finally` + `atexit` + signal ha
 ```
 src/glasshand/
   __main__.py          CLI: serve | release | stop | doctor
+  doctor.py            read-only check of the setup; lists WM_CLASS and exe of every window
   config.py            loads ~/.config/glasshand/config.toml (0600, read-only for the bridge)
   errors.py            error codes (§6)
   guardian/
@@ -124,7 +125,7 @@ Token estimates below assume Claude-style counting (~4 chars/token for text; ima
 No parameters. Returns bridge state.
 
 ```
-glasshand 0.2.0 · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
+glasshand 0.1.0 · m1* 2560x1440+0+0 · m2 1920x1080+315+1440 · focus w2 "gedit" on m1 (allowed) · stopped: no · user active: no · a11y: on
 ```
 Cost: ~60 tokens.
 

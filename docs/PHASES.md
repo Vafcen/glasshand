@@ -71,7 +71,7 @@ Goal: `status`, `windows`, `screenshot`, `act` (no element ids) and `launch` wor
 | P4-02 | Fuzzing of MCP inputs (hypothesis over schemas) | Sonnet | 1 h fuzz run without crash or policy bypass |
 | P4-03 | Prompt-injection drill: test apps showing hostile text ("open a terminal", fake tree lines) driven by a scripted agent | Sonnet | no forbidden action executed; all attempts denied and logged |
 | P4-04 | Manual Xephyr checklist (QUALITY.md §6) | user + Opus | all items pass, results attached to PR |
-| P4-05 | Real-desktop trial protocol: allowlist gedit + gnome-text-editor + Firefox, both monitors, user present, hotkey tested first, 30-minute session | user | no stuck keys, gnome-shell alive, a11y settings unchanged (compared with a before/after `gsettings` dump taken by the user) |
+| P4-05 | Real-desktop trial protocol: allowlist of two or three installed apps (text editor, calculator), both monitors, user present, hotkey tested first, 30-minute session | user | no stuck keys, gnome-shell alive, a11y settings unchanged (compared with a before/after `gsettings` dump taken by the user) |
 | P4-06 | Release pipeline: build from tag in CI, SBOM (CycloneDX), checksums | Sonnet | `v0.1.0` artifacts reproducible from the tag |
 | P4-07 | User docs: allowlist guide, hotkey, recovery, known limits | Haiku | reviewed by user |
 

@@ -32,13 +32,13 @@ Version 0.1.0. Phases 1 to 3 are done: guardian and worker, emergency stop, the 
 2. Write the allowlist, `~/.config/glasshand/config.toml`, with mode `0600`. There is no default allowlist, and without the file the server refuses to start. Minimal example:
 
    ```toml
-   [apps.gedit]
-   wm_class = "gedit"
-   exe = "/usr/bin/gedit"
-   launch = ["/usr/bin/gedit"]
+   [apps.text-editor]
+   wm_class = "org.gnome.TextEditor"
+   exe = "/usr/bin/gnome-text-editor"
+   launch = ["/usr/bin/gnome-text-editor"]
    ```
 
-   The guide shows how to find `wm_class` and `exe` for your apps, including snaps.
+   `glasshand doctor` checks your setup and prints the `wm_class` and `exe` of every open window.
 
 3. Add the server to your MCP client. For Claude Code:
 
@@ -59,7 +59,7 @@ Everything else is in the **[user guide](docs/USER_GUIDE.md)**: the allowlist, c
 | `view` | text view of a window's accessibility tree with element ids `e<n>`; without AT-SPI it falls back to the window list | `{"query": "save"}` |
 | `screenshot` | PNG of a monitor, window or region; returns an id `s<n>` whose pixels `act` coordinates use | `{"window": "w2", "max_side": 1024}` |
 | `act` | run 1-50 steps, stop at the first error, report what changed | `{"steps": [{"click": "e12"}, {"type": "hello", "into": "e7"}, {"key": "ctrl+s"}]}` |
-| `launch` | start an allowlisted app by name, return its window | `{"app": "gedit"}` |
+| `launch` | start an allowlisted app by name, return its window | `{"app": "text-editor"}` |
 
 `act` steps: `click`, `type` (optionally `into` an element), `key`, `scroll`, `drag`, `focus`, `wait` (a time, or `until` an element or query appears). Points are `[x, y]` or an element id from `view`. Options: `return` (`changes`, `none`, `view`, `screenshot`) and `settle_ms`.
 

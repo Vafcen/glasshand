@@ -106,9 +106,7 @@ class Limits:
     x_request_timeout_s: float = 1.0
     atspi_call_timeout_s: float = 1.5
     view_timeout_s: float = 5.0
-    screenshot_timeout_s: float = 3.0
     act_timeout_s: float = 30.0
-    wait_step_timeout_s: float = 10.0
     launch_timeout_s: float = 15.0
     key_held_timeout_s: float = 1.5
 

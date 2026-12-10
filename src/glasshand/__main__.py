@@ -1,9 +1,9 @@
 """Command-line entry point.
 
 ``serve`` (what the MCP client runs: the guardian, which starts the worker), ``stop`` (emergency
-stop through the stop file), ``release`` (manual recovery) and ``--version``. ``worker`` is
-internal: only the guardian starts it, with the journal socket it inherits. ``doctor`` comes in a
-later task.
+stop through the stop file), ``release`` (manual recovery), ``doctor`` (read-only check of the
+setup) and ``--version``. ``worker`` is internal: only the guardian starts it, with the journal
+socket it inherits.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import sys
 from collections.abc import Sequence
 
 from glasshand import __version__
+from glasshand.doctor import doctor
 from glasshand.errors import GlasshandError
 from glasshand.guardian.cleanup import release_everything
 from glasshand.guardian.journal import JournalError, default_mirror_path
@@ -40,6 +41,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emergency stop: refuse every further action until the bridge is restarted",
         description="Create $XDG_RUNTIME_DIR/glasshand/STOP. The running bridge releases "
         "every key and refuses all actions; remove the file and restart the bridge to clear it.",
+    )
+    sub.add_parser(
+        "doctor",
+        help="check the setup and list the open windows' WM_CLASS and executable (read-only)",
+        description="Check the config file, the environment and the X display, and list every "
+        "window with the values an allowlist entry needs. It only reads.",
     )
     worker = sub.add_parser("worker")  # internal: no help entry
     worker.add_argument("--journal-fd", type=int, required=True)
@@ -109,6 +116,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve()
     if args.command == "stop":
         return _stop()
+    if args.command == "doctor":
+        return doctor(os.environ)
     if args.command == "worker":
         return run_worker(args.journal_fd, args.display, args.notice)
     parser.print_usage(sys.stderr)

@@ -6,6 +6,7 @@ session bus that ``scripts/ci-integration.sh`` creates with ``dbus-run-session``
 
 import asyncio
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -189,3 +190,19 @@ def test_screen_locked_follows_the_fake_service() -> None:
     assert (locked, unlocked) == (True, False)
     assert first in (False, None)  # None: absent state not testable on this host
     assert last in (False, None)
+
+
+def test_doctor_lists_every_window_with_its_class_and_exe(
+    x_display: str, test_windows: list[tuple[Any, int]], tmp_path: Path
+) -> None:
+    (tmp_path / "glasshand").mkdir(mode=0o700)
+    env = {**os.environ, "DISPLAY": x_display, "XDG_CONFIG_HOME": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, "-P", "-m", "glasshand", "doctor"],
+        env=env, capture_output=True, text=True, timeout=30, check=False,
+    )  # fmt: skip
+    assert "FAIL config: config file not found" in result.stdout, result.stderr
+    exe = Path(sys.executable).resolve()
+    assert f'wm_class = "Alpha"  exe = "{exe}"  not allowed' in result.stdout
+    assert "title alpha" not in result.stdout
+    assert result.returncode == 1

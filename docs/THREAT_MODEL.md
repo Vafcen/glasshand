@@ -95,7 +95,7 @@ Detection, any match = sensitive:
 
 Policy:
 - `type` and `key` (except navigation keys Tab/Shift+Tab/Escape) into a sensitive target → `PASSWORD_FIELD`.
-- **Fail closed**: if the focused element cannot be classified (AT-SPI unavailable or timed out), typing is refused unless the app has `type_without_a11y = true` in config (phase 2 runs only with such apps; terminals are never eligible).
+- **Fail closed**: if the focused element cannot be classified (AT-SPI unavailable or timed out), typing is refused unless the app has `type_without_a11y = true` in config (terminals are never eligible).
 - TOCTOU: focus is re-checked before each 20-char chunk; a dialog stealing focus (e.g. a sudo prompt) aborts with `FOCUS_CHANGED`.
 - Values of password fields are never included in views, logs or diffs.
 
