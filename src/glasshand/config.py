@@ -152,6 +152,9 @@ def load_config(path: Path | None = None) -> Config:
     except tomllib.TOMLDecodeError as exc:
         msg = f"{target}: invalid TOML: {exc}"
         raise ConfigError(msg) from exc
+    except RecursionError as exc:  # a few hundred nested brackets exhaust the pure-Python parser
+        msg = f"{target}: invalid TOML: nested too deeply"
+        raise ConfigError(msg) from exc
     return parse_config(data)
 
 

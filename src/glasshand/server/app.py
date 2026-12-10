@@ -424,7 +424,7 @@ _EXTRAS: Final[dict[str, frozenset[str]]] = {
 
 def _parse_click(raw: Mapping[str, Any], value: object, space: str | None) -> Step:
     button = raw.get("button", "left")
-    if button not in _BUTTONS:
+    if not isinstance(button, str) or button not in _BUTTONS:  # a list or dict is unhashable
         raise _invalid("button must be left, right or middle")
     count = _int(raw.get("count", 1), "count", 1, 3)
     return ClickStep(_point(value, "click"), space, _BUTTONS[button], count)
@@ -1353,7 +1353,7 @@ class _Batch:
         return centre
 
     def _pointer_targets(self, gate: _Gate) -> None:
-        """Every point must be on a monitor and on top of an allowed window."""
+        """Every point must be on a monitor, on top of an allowed window that is not sensitive."""
         layout = self._s.desktop.layout()
         for x, y in gate.points:
             if layout.classify(x, y) == OFF_SCREEN:
@@ -1371,6 +1371,8 @@ class _Batch:
                 raise GlasshandError(ErrorCode.APP_NOT_ALLOWED, f"no app window at {x},{y}")
             gate.window = gate.window or window
             self._require_allowed(window)
+            if is_sensitive_window(window.info):  # a prompt or shell modal: never clicked
+                raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
             # What X itself has on top there must be that same window: a menu, notification,
             # tooltip or shell window (override-redirect, not in the client list) may cover it.
             top = desktop.top_level_at(x, y)

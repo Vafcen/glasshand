@@ -10,7 +10,7 @@ pointer-target checks of ``act`` run afterwards, unchanged, on the point this yi
 from collections.abc import Iterable
 
 from glasshand.a11y.ids import ObjectRef
-from glasshand.a11y.tree import _ACCESSIBLE, _COMPONENT, _SCREEN_COORDS, TreeBus, _decode_states
+from glasshand.a11y.tree import _ACCESSIBLE, _COMPONENT, _SCREEN_COORDS, TreeBus, reply_states
 from glasshand.errors import ErrorCode, GlasshandError
 from glasshand.x11.connection import Geometry
 
@@ -83,7 +83,7 @@ async def read_extents(bus: TreeBus, ref: ObjectRef, relative: bool = False) -> 
     not answer (the caller reports those as they are).
     """
     dest, path = ref
-    states = _decode_states((await bus.call(dest, path, _ACCESSIBLE, "GetState"))[0])
+    states = reply_states(await bus.call(dest, path, _ACCESSIBLE, "GetState"))
     if _SHOWING not in states:
         return None
     try:

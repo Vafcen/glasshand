@@ -691,6 +691,30 @@ def _short_interfaces(names: Any) -> frozenset[str]:
     return frozenset(name.removeprefix(_ATSPI_PREFIX) for name in names if isinstance(name, str))
 
 
+def reply_states(body: list[Any]) -> frozenset[str]:
+    """The states of a ``GetState`` reply (``au``); ``A11Y_UNAVAILABLE`` if it is anything else.
+
+    An application can answer with an empty or oddly typed body; that must reach the agent as an
+    error line, not as an ``IndexError`` or ``TypeError`` from the decoder.
+    """
+    words = body[0] if body else None
+    if not isinstance(words, list | tuple) or not all(
+        isinstance(word, int) and not isinstance(word, bool) for word in words
+    ):
+        raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "the application sent an unreadable state")
+    return _decode_states(words)
+
+
+def reply_interfaces(body: list[Any]) -> frozenset[str]:
+    """The short interface names of a ``GetInterfaces`` reply (``as``), as ``reply_states``."""
+    names = body[0] if body else None
+    if not isinstance(names, list | tuple):
+        raise GlasshandError(
+            ErrorCode.A11Y_UNAVAILABLE, "the application sent unreadable interfaces"
+        )
+    return _short_interfaces(names)
+
+
 def _text(body: list[Any]) -> str:
     """The first reply value as a string; a Variant is unwrapped."""
     value = body[0] if body else ""

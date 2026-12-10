@@ -22,8 +22,8 @@ from glasshand.a11y.tree import (
     A11yNode,
     A11yTree,
     TreeBus,
-    _decode_states,
-    _short_interfaces,
+    reply_interfaces,
+    reply_states,
 )
 from glasshand.errors import ErrorCode, GlasshandError
 
@@ -133,10 +133,8 @@ class ElementOps:
         ``STALE_ID`` when the object is gone; ``TIMEOUT`` / ``A11Y_UNAVAILABLE`` as they are.
         """
         dest, path = ref
-        states = _decode_states((await self._bus.call(dest, path, _ACCESSIBLE, "GetState"))[0])
-        ifaces = _short_interfaces(
-            (await self._bus.call(dest, path, _ACCESSIBLE, "GetInterfaces"))[0]
-        )
+        states = reply_states(await self._bus.call(dest, path, _ACCESSIBLE, "GetState"))
+        ifaces = reply_interfaces(await self._bus.call(dest, path, _ACCESSIBLE, "GetInterfaces"))
         actions = 0
         if "Action" in ifaces:
             try:
@@ -163,6 +161,12 @@ class ElementOps:
         must have grown by ``len(text)``. ``INVALID_ARGS`` otherwise (read-only, maximum
         length), saying how many characters were taken.
         """
+        try:
+            text.encode()
+        except UnicodeEncodeError:  # a lone surrogate: no application can take it
+            raise GlasshandError(
+                ErrorCode.UNMAPPABLE_CHAR, "the text is not valid Unicode (lone surrogate)"
+            ) from None
         length = await self._insert_length(ref, text)
         before = await self._prop(ref, _TEXT, "CharacterCount")
         if before is None:
