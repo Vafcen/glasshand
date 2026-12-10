@@ -23,7 +23,7 @@ import os
 import sys
 from typing import Any, TextIO
 
-from Xlib import X
+from Xlib import X, Xutil
 from Xlib import display as xdisplay
 
 KEYSYM_ISO_LEVEL3_SHIFT = 0xFE03
@@ -70,6 +70,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--display", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--pinned", action="store_true", help="ask the WM to keep 10,10")
     args = parser.parse_args()
 
     display = xdisplay.Display(f"unix{args.display}")
@@ -88,6 +89,8 @@ def main() -> int:
     )
     window.set_wm_name("glasshand keylog")
     window.set_wm_class("glasshand-keylog", "Glasshand-keylog")
+    if args.pinned:  # otherwise the window manager places the window where there is room
+        window.set_wm_normal_hints(flags=Xutil.USPosition)
     window.map()
     display.sync()
     while display.next_event().type != X.MapNotify:

@@ -601,12 +601,22 @@ class App:
                 content = _text(format_error(GlasshandError(ErrorCode.INTERNAL)))
             if name != "act":  # act audits its call and every step itself
                 try:
-                    self._s.audit.record(name, result=result, duration_ms=self._ms(started))
+                    self._audit_tool(name, result, started)
                 except OSError:
                     _LOG.exception("audit log write failed")
                     line = format_error(GlasshandError(ErrorCode.INTERNAL))
                     return types.CallToolResult(content=_text(line), is_error=True)
             return types.CallToolResult(content=content, is_error=failed)
+
+    def _audit_tool(self, name: str, result: ErrorCode | None, started: float) -> None:
+        """One record for a tool other than ``act``; a policy denial is a ``security`` record."""
+        duration = self._ms(started)
+        if result in _POLICY_CODES:
+            self._s.audit.record_security(
+                SecurityEvent.POLICY_DENIAL, name, result=result, duration_ms=duration
+            )
+        else:
+            self._s.audit.record(name, result=result, duration_ms=duration)
 
     # -- status and windows ------------------------------------------------------------
 
