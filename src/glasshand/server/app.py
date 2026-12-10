@@ -48,7 +48,7 @@ from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
 from glasshand.a11y import view as a11y_view
-from glasshand.a11y.element import Extents, window_offset
+from glasshand.a11y.element import Extents, on_screen, window_offset
 from glasshand.a11y.ids import ElementIds, ObjectRef
 from glasshand.a11y.sensitive import Classifier
 from glasshand.a11y.tree import A11yTree
@@ -201,8 +201,9 @@ class A11yHealth(Protocol):
 TreeReader = Callable[[WindowSnapshot, str | None], Awaitable[A11yTree]]
 """Reads the accessibility tree of a window (and its title, a tie-breaker); bounded by the
 view timeout. Raises ``A11Y_UNAVAILABLE`` / ``TIMEOUT`` when AT-SPI cannot answer."""
-ExtentsReader = Callable[[ObjectRef], Awaitable[Extents | None]]
-"""Re-reads the root-coordinate extents of one element (``None``: not showing)."""
+ExtentsReader = Callable[[ObjectRef, bool], Awaitable[Extents | None]]
+"""Re-reads the extents of one element (``None``: not showing): in screen coordinates, or
+relative to its top-level window when the flag is true."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1049,17 +1050,32 @@ class _Batch:
             return await self._element_centre(target, gate)
         return self._s.screenshots.to_root(space, target[0], target[1])
 
-    async def _frame_offset(self, window: WindowSnapshot, read: ExtentsReader) -> tuple[int, int]:
-        """Offset from AT-SPI screen extents to root coordinates, from the window's frame."""
-        frame_ref = self._app._frames.get(window.xid)
-        frame = None
-        if frame_ref is not None:
-            try:
-                frame = await read(frame_ref)
-            except GlasshandError as exc:
-                if exc.code is not ErrorCode.STALE_ID:
-                    raise
-        return window_offset(frame, window.geometry, window.outer)
+    async def _placement(
+        self, window: WindowSnapshot, read: ExtentsReader
+    ) -> tuple[bool, tuple[int, int]]:
+        """How to place elements of ``window``: ``(read window-relative extents, offset)``.
+
+        Screen extents are used only when the window's frame is where X has the window;
+        otherwise (GTK4) window-relative ones plus the window's own origin.
+        """
+        if on_screen(await self._frame(window, read, False), window.geometry, window.outer):
+            return False, (0, 0)
+        frame = await self._frame(window, read, True)
+        return True, window_offset(frame, window.geometry, window.gtk_extents)
+
+    async def _frame(
+        self, window: WindowSnapshot, read: ExtentsReader, relative: bool
+    ) -> Extents | None:
+        """Extents of the frame seen in the window's last view; ``None`` if unknown or gone."""
+        ref = self._app._frames.get(window.xid)
+        if ref is None:
+            return None
+        try:
+            return await read(ref, relative)
+        except GlasshandError as exc:
+            if exc.code is not ErrorCode.STALE_ID:
+                raise
+            return None
 
     async def _element_centre(self, eid: str, gate: _Gate) -> tuple[int, int]:
         """The centre, in root coordinates, of element ``eid`` as it is right now.
@@ -1081,8 +1097,9 @@ class _Batch:
         read = self._s.read_extents
         if read is None:
             raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "element ids need AT-SPI")
+        relative, (dx, dy) = await self._placement(window, read)
         try:
-            extents = await read(ref)
+            extents = await read(ref, relative)
         except GlasshandError as exc:
             if exc.code is not ErrorCode.STALE_ID:
                 raise
@@ -1090,7 +1107,6 @@ class _Batch:
             raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists") from None
         if extents is None or extents[2] <= 0 or extents[3] <= 0:
             raise _invalid(f"element {eid} is not visible")
-        dx, dy = await self._frame_offset(window, read)
         x, y, width, height = extents
         centre = (x + dx + width // 2, y + dy + height // 2)
         if not _contains(window, *centre):

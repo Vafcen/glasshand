@@ -83,9 +83,9 @@ def main() -> int:
                     "event": "button_press"
                     if kind == Gdk.EventType.BUTTON_PRESS
                     else "button_release",
-                    "button": int(event.button),
-                    "x_root": float(event.x_root),
-                    "y_root": float(event.y_root),
+                    "button": int(event.get_button()[1]),
+                    "x_root": float(event.get_root_coords()[1]),
+                    "y_root": float(event.get_root_coords()[2]),
                 }
             )
         Gtk.main_do_event(event)

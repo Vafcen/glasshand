@@ -85,8 +85,8 @@ class Bridge:
                 bus, win, title=title, view_timeout_s=config.limits.view_timeout_s
             )
 
-        async def extents_of(ref: ObjectRef) -> Extents | None:
-            return await read_extents(bus, ref)
+        async def extents_of(ref: ObjectRef, relative: bool) -> Extents | None:
+            return await read_extents(bus, ref, relative)
 
         services = Services(
             config=config,

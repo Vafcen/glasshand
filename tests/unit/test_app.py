@@ -1457,6 +1457,8 @@ class FakeTrees:
             "/name": (150, 150, 100, 40),
             "/frame": (100, 100, 800, 600),
         }
+        self.relative: dict[str, Any] = {}
+        """Window-relative extents, where they differ from ``extents``."""
         self.extent_reads: list[str] = []
 
     async def read_tree(self, win: WindowSnapshot, title: str | None) -> A11yTree:
@@ -1465,9 +1467,11 @@ class FakeTrees:
             raise self.error
         return A11yTree(win.xid, (_APP, "/app"), self.root, False, 4)
 
-    async def read_extents(self, ref: tuple[str, str]) -> Any:
+    async def read_extents(self, ref: tuple[str, str], relative: bool) -> Any:
         self.extent_reads.append(ref[1])
         value = self.extents[ref[1]]
+        if relative:
+            value = self.relative.get(ref[1], value)
         if isinstance(value, Exception):
             raise value
         return value
@@ -1657,7 +1661,7 @@ def test_click_by_id_goes_to_the_centre_of_the_element(world: World, trees: Fake
     result = call(app, "act", {"steps": [{"click": "e1", "button": "right"}]})
     assert text_of(result).startswith("ok 1/1")
     assert world.mouse.calls == [("click", 200, 170, 3, 1)]
-    assert trees.extent_reads == ["/name", "/frame"]
+    assert trees.extent_reads == ["/frame", "/name"]
     record = world.audit()[-2]
     assert record["step"] == "click"
     assert record["at"] == [[200, 170]]
@@ -1797,9 +1801,10 @@ def test_80_node_view_fits_the_token_budget(world: World, trees: FakeTrees) -> N
 def test_gtk4_window_relative_extents_are_translated(world: World, trees: FakeTrees) -> None:
     app = world.app()
     seen(world, app)
-    # GTK4 on X11: the frame and its elements are relative to the window at 100,100.
+    # GTK4 puts every element at the screen origin; only window-relative extents are usable.
     trees.extents["/frame"] = (0, 0, 800, 600)
-    trees.extents["/name"] = (50, 50, 100, 40)
+    trees.extents["/name"] = (0, 0, 100, 40)
+    trees.relative["/name"] = (50, 50, 100, 40)
     result = call(app, "act", {"steps": [{"click": "e1"}]})
     assert text_of(result).startswith("ok 1/1")
     assert world.mouse.calls == [("click", 200, 170, 1, 1)]

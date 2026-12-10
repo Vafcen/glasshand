@@ -195,8 +195,8 @@ def build_app(
             a11y, window, title=title, view_timeout_s=config.limits.view_timeout_s
         )
 
-    async def extents_of(ref: ObjectRef) -> Extents | None:
-        return await read_extents(a11y, ref)
+    async def extents_of(ref: ObjectRef, relative: bool) -> Extents | None:
+        return await read_extents(a11y, ref, relative)
 
     services = Services(
         config=config,

@@ -32,7 +32,7 @@ def test_mcp_session_end_to_end(x_display: str, tmp_path: Path) -> None:
     with running_bridge(tmp_path, x_display) as bridge:
         server = bridge.server
         tools = [tool["name"] for tool in server.list_tools()]
-        assert tools == ["status", "windows", "screenshot", "act", "launch"]
+        assert tools == ["status", "windows", "view", "screenshot", "act", "launch"]
 
         status = McpProcess.text(server.call_tool("status", {}))
         assert status.startswith("glasshand "), bridge.log()
