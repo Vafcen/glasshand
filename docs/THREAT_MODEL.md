@@ -147,7 +147,8 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 - Minimal runtime dependencies (four, DESIGN.md §1.3).
 - `pip-audit` on every CI run and weekly; Dependabot for pip and GitHub Actions; updates go through normal PRs with green CI.
 - GitHub Actions pinned by commit SHA; workflow `permissions: contents: read` by default.
-- Release (phase 4): built in CI from a tag, with SBOM (CycloneDX) and checksums.
+- Release (phase 4): built in CI from a tag, twice and byte-identical, with SBOM (CycloneDX) and checksums.
+- Nothing is imported from the working directory, which is whatever project the MCP client has open: the installed `glasshand` executable does not add it to `sys.path`, and the guardian starts the worker with `python -P`. Running the server as `python -m glasshand` would add it, so the documentation never suggests that.
 
 ## 6. Residual risks (accepted)
 

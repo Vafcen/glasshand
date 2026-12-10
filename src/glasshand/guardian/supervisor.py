@@ -2,7 +2,7 @@
 
 DESIGN.md §1.1 and THREAT_MODEL.md §5.1/§5.8. The guardian is the parent process:
 
-* it starts the worker with ``posix_spawn`` (``python -m glasshand worker --journal-fd N``); the
+* it starts the worker with ``posix_spawn`` (``python -P -m glasshand worker --journal-fd N``); the
   worker inherits stdin/stdout (the MCP stdio) and exactly one more descriptor, its end of the
   journal ``socketpair``. The guardian then gives up its own copies of stdin/stdout, so EOF on
   stdin reaches the worker only;
@@ -157,8 +157,12 @@ class ProcessWorker:
 
 
 def worker_argv(journal_fd: int) -> list[str]:
-    """The default worker command line."""
-    return [sys.executable, "-m", "glasshand", "worker", "--journal-fd", str(journal_fd)]
+    """The default worker command line.
+
+    ``-P`` keeps the working directory out of ``sys.path``: an MCP client starts the bridge in
+    whatever project it has open, and a module there named like one of ours must not be loaded.
+    """
+    return [sys.executable, "-P", "-m", "glasshand", "worker", "--journal-fd", str(journal_fd)]
 
 
 class ProcessSpawner:

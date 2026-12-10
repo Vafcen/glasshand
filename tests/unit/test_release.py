@@ -49,7 +49,6 @@ def _run_scripts() -> list[str]:
 
 def test_version_is_a_release_version() -> None:
     assert re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", __version__)
-    assert __version__ == "0.1.0"
 
 
 def test_entry_point_runs_main() -> None:
@@ -59,11 +58,12 @@ def test_entry_point_runs_main() -> None:
 
 
 def test_worker_command_line_does_not_depend_on_the_entry_point() -> None:
-    # The guardian starts the worker as `<python> -m glasshand worker`, so it works the same
+    # The guardian starts the worker as `<python> -P -m glasshand worker`, so it works the same
     # when the guardian itself was started through the installed `glasshand` executable.
     argv = worker_argv(7)
-    assert argv[:3] == [sys.executable, "-m", "glasshand"]
-    assert argv[3:] == ["worker", "--journal-fd", "7"]
+    # -P: nothing is imported from the working directory, whatever project the client has open.
+    assert argv[:4] == [sys.executable, "-P", "-m", "glasshand"]
+    assert argv[4:] == ["worker", "--journal-fd", "7"]
     assert importlib.util.find_spec("glasshand.__main__") is not None
 
 

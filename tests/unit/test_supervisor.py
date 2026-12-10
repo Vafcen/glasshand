@@ -445,7 +445,15 @@ def test_spawn_failure_keeps_the_stdio_and_restores_the_flags() -> None:
 
 
 def test_default_worker_argv() -> None:
-    assert worker_argv(7) == [sys.executable, "-m", "glasshand", "worker", "--journal-fd", "7"]
+    assert worker_argv(7) == [
+        sys.executable,
+        "-P",
+        "-m",
+        "glasshand",
+        "worker",
+        "--journal-fd",
+        "7",
+    ]
 
 
 def test_process_worker_lifecycle() -> None:
