@@ -1,0 +1,184 @@
+name: Release
+
+# A pushed tag v* builds, verifies and drafts a GitHub release. workflow_dispatch is a dry run:
+# it builds and verifies but never publishes. Nothing is uploaded to a package index and there
+# are no secrets besides GITHUB_TOKEN.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/glasshand/__init__.py)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '$version' is not MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" != "v$version" ]]; then
+            echo "::error::tag '$REF_NAME' does not match version 'v$version'"
+            exit 1
+          fi
+          echo "version $version"
+      - name: The tagged commit is on main and its CI run was green
+        run: |
+          set -euo pipefail
+          problems=0
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::commit $SHA is not on main"
+            problems=1
+          fi
+          green="$(gh api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
+            -f head_sha="$SHA" -f event=push -f branch=main -f status=success \
+            --jq '.total_count')"
+          if [[ "$green" -lt 1 ]]; then
+            echo "::error::no successful CI run on main for commit $SHA"
+            problems=1
+          fi
+          if [[ "$problems" -ne 0 ]]; then
+            # A dry run may start from any branch: report, do not fail.
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              exit 1
+            fi
+            echo "dry run: the problems above would block a tagged release"
+          fi
+
+  build:
+    name: build (${{ matrix.copy }})
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Two independent builds of the same commit; compare checks that they are identical.
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [a, b]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Build the sdist and the wheel
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          uv build --out-dir dist
+          (cd dist && sha256sum -- * | tee ../SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.copy }}
+          path: dist/
+          if-no-files-found: error
+
+  compare:
+    name: reproducible
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: builds
+      - name: The two builds must be byte-identical
+        run: |
+          set -euo pipefail
+          (cd builds/dist-a && sha256sum -- *) | tee sums-a
+          (cd builds/dist-b && sha256sum -- *) | tee sums-b
+          if ! cmp -s sums-a sums-b; then
+            echo "::error::the two builds differ"
+            exit 1
+          fi
+          echo "both builds are byte-identical"
+
+  assets:
+    name: sbom and checksums
+    needs: compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-a
+          path: release
+      - name: SBOM, requirements with hashes, SHA256SUMS
+        run: |
+          set -euo pipefail
+          # CycloneDX SBOM of the locked runtime dependencies.
+          uv export --format cyclonedx1.5 --no-dev --locked --preview-features sbom-export \
+            --output-file release/glasshand.cdx.json
+          # Locked runtime dependencies with hashes, then the wheel with its hash, so that
+          # `pip install --require-hashes -r requirements-hashes.txt` installs everything.
+          uv export --format requirements.txt --no-dev --locked --no-emit-project \
+            --no-header --output-file release/requirements-hashes.txt
+          wheel="$(cd release && ls -- *.whl)"
+          wheel_hash="$(sha256sum -- "release/$wheel" | cut -d' ' -f1)"
+          echo "./$wheel --hash=sha256:$wheel_hash" >> release/requirements-hashes.txt
+          (cd release && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)
+          cat release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: publish (draft)
+    needs: assets
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The only job that can write: it creates a draft release, which the user publishes.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release/* --repo "$REPO" --verify-tag --draft \
+            --title "$TAG" --generate-notes

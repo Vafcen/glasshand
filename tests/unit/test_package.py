@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from glasshand.__main__ import main
 
 
 def test_version_string() -> None:
-    assert __version__ == "0.0.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", __version__)
 
 
 def test_main_prints_version(capsys: pytest.CaptureFixture[str]) -> None:

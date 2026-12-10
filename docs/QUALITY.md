@@ -125,3 +125,29 @@ Only after all pass: first real-desktop trial (PHASES.md phase 4), with a short 
 - Agents never push to `main`, never merge, never skip hooks or checks.
 - Branch protection is configured on GitHub by the user (Pro plan). A local `pre-push` hook that rejects pushes to `main` is added as a second line of defence.
 - Tag releases only from `main` with green CI (phase 4).
+
+## 8. Releasing
+
+Releases are built by `.github/workflows/release.yml`, only from a tag. Nothing is uploaded to PyPI and the workflow uses no secret besides `GITHUB_TOKEN`.
+
+**How to tag** (after the release PR is merged and CI on `main` is green):
+
+1. Make sure `glasshand.__version__` (`src/glasshand/__init__.py`) is the version to release.
+2. Optional local dry run of the version and reproducibility checks: `scripts/check-release.sh v0.1.0` (builds HEAD twice in clean temporary directories and compares the SHA-256 sums; run `uv sync` first, then it works offline).
+3. `git tag -a v0.1.0 -m "glasshand 0.1.0" <commit on main>` and `git push origin v0.1.0`. The "Release" workflow can also be started by hand (`workflow_dispatch`) as a dry run: it builds and verifies but never publishes.
+
+**What is checked**, in this order; any failure stops the release:
+
+1. `verify`: the tag equals `v` + `__version__`, the tagged commit is on `main`, and `ci.yml` has a successful push run for that commit.
+2. `build` (two independent jobs) and `reproducible`: both build the sdist and the wheel with `uv build`, with `SOURCE_DATE_EPOCH` set to the commit date and the build backend pinned by version in `pyproject.toml`. The SHA-256 sums of both builds must be identical.
+3. `assets`: the CycloneDX 1.5 SBOM of the locked runtime dependencies (`glasshand.cdx.json`, from `uv export --format cyclonedx1.5 --no-dev --locked`), `requirements-hashes.txt` (locked runtime dependencies plus the wheel, all with hashes) and `SHA256SUMS`.
+4. `publish`: the only job with `contents: write`; it creates a **draft** GitHub release with those files. Review it and publish it by hand.
+
+**How a user verifies a release**: download all files of the release into one directory, then
+
+```
+sha256sum --check SHA256SUMS
+python -m venv venv && venv/bin/pip install --require-hashes -r requirements-hashes.txt
+```
+
+The second command installs the wheel and every dependency only if each file matches its hash. To check reproducibility, check out the tag and run `scripts/check-release.sh <tag>`: the printed sums must equal the wheel and sdist lines of `SHA256SUMS`.

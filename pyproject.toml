@@ -14,6 +14,9 @@ dependencies = [
     "dbus-fast>=5.2.0",
 ]
 
+[project.scripts]
+glasshand = "glasshand.__main__:main"
+
 [dependency-groups]
 dev = [
     "ruff",
@@ -26,7 +29,8 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+# Pinned by exact version: part of the reproducible release build (QUALITY.md, Releasing).
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
