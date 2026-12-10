@@ -308,3 +308,24 @@ def test_terminal_without_flag_is_not_rejected_by_this_rule() -> None:
         }
     )
     assert config.apps[0].type_without_a11y is False
+
+
+def test_exe_symlinks_are_resolved_like_proc_exe(tmp_path: Path) -> None:
+    real = tmp_path / "real" / "app"
+    real.parent.mkdir()
+    real.touch()
+    (tmp_path / "current").symlink_to("real")  # as /snap/<name>/current
+    text = {"wm_class": "a", "exe": f"{tmp_path}/current/app", "launch": ["/usr/bin/a"]}
+    (app,) = cfg.parse_config({"apps": {"a": text}}).apps
+    assert app.exe == str(real)
+
+
+def test_a_symlink_does_not_hide_a_terminal(tmp_path: Path) -> None:
+    (tmp_path / "xterm").touch()
+    (tmp_path / "editor").symlink_to("xterm")
+    text = {
+        "wm_class": "a", "exe": f"{tmp_path}/editor", "launch": ["/usr/bin/a"],
+        "type_without_a11y": True,
+    }  # fmt: skip
+    with pytest.raises(ConfigError, match="never allowed for terminals"):
+        cfg.parse_config({"apps": {"a": text}})

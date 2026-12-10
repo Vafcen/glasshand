@@ -2470,3 +2470,56 @@ def test_wait_until_bounds_a_hanging_read(world: World, trees: FakeTrees) -> Non
     world.read_tree = hang
     out = steps_of(world.app(), wait_step({"query": "Save"}, 100))
     assert out.startswith("error STEP 1/1 TIMEOUT")
+
+
+# --------------------------------------------------------------------------------------------
+# Keys never go to something that covers the focused window (P4-01)
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("step", [{"type": "x"}, {"key": "ctrl+s"}, {"key": "Return"}])
+def test_keys_are_refused_while_the_shell_covers_the_focused_window(
+    world: World, step: dict[str, Any]
+) -> None:
+    # gnome-shell is modal (polkit prompt, run dialog, overview): the editor is still the active
+    # window, but keys would go to the shell.
+    world.desktop.cover = 999
+    out = text_of(act(world, [step]))
+    assert out.startswith("error STEP 1/1 APP_NOT_ALLOWED: something covers w1")
+    assert world.keys.typed == [] and world.keys.chords == []
+
+
+def test_typing_stops_when_the_shell_covers_the_window_midway(world: World) -> None:
+    def prompt(index: int) -> None:
+        if index == 2:
+            world.desktop.cover = 999
+
+    world.keys.on_char = prompt
+    out = text_of(act(world, [{"type": "hello"}]))
+    assert out.startswith("error STEP 1/1 FOCUS_CHANGED")
+    assert "".join(world.keys.typed) == "he"
+
+
+def test_a_partly_covered_window_can_be_typed_into(world: World) -> None:
+    popup = window("w9", 99, "gedit", "/usr/bin/gedit", Geometry(300, 300, 400, 200))
+    world.desktop.stacked.append(popup)  # over the centre of w1
+    assert text_of(act(world, [{"type": "x"}])).startswith("ok 1/1")
+
+
+def test_a_window_outside_every_monitor_gets_no_keys(world: World) -> None:
+    world.desktop.stacked[0] = replace(EDITOR, geometry=Geometry(-5000, -5000, 800, 600))
+    out = text_of(act(world, [{"type": "x"}]))
+    assert "APP_NOT_ALLOWED: something covers w1" in out
+    assert world.keys.typed == []
+
+
+def test_configured_sensitive_patterns_apply_to_into(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", EDIT)
+    policy = replace(world.config.policy, extra_sensitive_patterns=("^name$",))
+    world.config = replace(world.config, policy=policy)
+    app = world.app()
+    seen(world, app)
+    assert "PASSWORD_FIELD" in steps_of(app, {"type": "x", "into": "e1"})
+    assert elements.calls == []

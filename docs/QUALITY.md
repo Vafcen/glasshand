@@ -113,6 +113,7 @@ Checklist (record results in the PR):
 7. Non-allowed windows masked in screenshots.
 8. Xephyr with two RandR monitors in the user's layout (`Xephyr :2 -screen 2560x2520` + `xrandr --setmonitor`): clicks on m2 land correctly, dead-zone clicks return `OFF_SCREEN`.
 9. Real apps from the allowlist: gedit, gnome-text-editor, Firefox: `view` returns usable trees, typical tasks cost what DESIGN.md estimates (record token counts).
+10. With an allowed app focused, open the overview, the run dialog (Alt+F2) and, if possible, a polkit prompt: `act` with `type` or `key` answers `APP_NOT_ALLOWED` (something covers the window) each time, and works again once it is closed.
 
 Only after all pass: first real-desktop trial (PHASES.md phase 4), with a short allowlist, user present, hotkey tested first.
 

@@ -193,7 +193,11 @@ def build_app(
 
     async def tree_of(window: WindowSnapshot, title: str | None) -> A11yTree:
         return await read_tree(
-            a11y, window, title=title, view_timeout_s=config.limits.view_timeout_s
+            a11y,
+            window,
+            title=title,
+            view_timeout_s=config.limits.view_timeout_s,
+            secret_labels=config.policy.extra_sensitive_patterns,
         )
 
     async def extents_of(ref: ObjectRef, relative: bool) -> Extents | None:
@@ -216,7 +220,8 @@ def build_app(
         sleep=time.sleep,
         notices=tuple(notices),
         a11y=a11y,
-        classify_focus=make_classifier(a11y),  # the same bus: a tripped bus gives None verdicts
+        # The same bus: a tripped bus gives None verdicts.
+        classify_focus=make_classifier(a11y, config.policy.extra_sensitive_patterns, desktop.title),
         read_tree=tree_of,
         read_extents=extents_of,
         elements=ElementOps(a11y),

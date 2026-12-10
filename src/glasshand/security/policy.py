@@ -177,22 +177,22 @@ def _chord(value: str | Chord) -> Chord:
 
 
 def _matches(rule: Chord, chord: Chord) -> bool:
-    """A rule hits when it has the same keys and its modifiers are held (exactly, if keyless)."""
-    if rule.keys != chord.keys:
-        return False
+    """A rule hits when the chord holds all its keys and modifiers (exactly, if it is keyless).
+
+    A subset is enough: every key of a chord goes down together, so ``ctrl+alt+t+x`` presses
+    ``ctrl+alt+t`` on the way.
+    """
     if not rule.keys:
-        return rule.modifiers == chord.modifiers
-    return rule.modifiers <= chord.modifiers
+        return rule == chord
+    return rule.keys <= chord.keys and rule.modifiers <= chord.modifiers
 
 
 _BUILTIN_FORBIDDEN: tuple[Chord, ...] = (
     parse_chord("ctrl+alt+delete"),
     parse_chord("ctrl+alt+backspace"),
     *(parse_chord(f"ctrl+alt+{key}") for key in sorted(_F_KEYS)),
-    parse_chord("super+l"),
     parse_chord("alt+F2"),
     parse_chord("ctrl+alt+t"),
-    parse_chord("super"),
     *(parse_chord(text) for text in DEFAULT_STOP_CHORDS),
 )
 
@@ -201,13 +201,18 @@ def is_forbidden(chord: str | Chord, extra: Iterable[str] = (), stop: Iterable[s
     """Return whether ``chord`` is forbidden.
 
     The built-ins are Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1-F12, Alt+SysRq with any
-    key, Super+L, Alt+F2, Ctrl+Alt+T, Super alone and the default emergency-stop chords. ``extra``
-    (``[policy] extra_forbidden_chords``) and ``stop`` (the configured stop hotkeys) only add to
-    them. Extra modifiers on top of a forbidden combination do not escape it, except that Super
-    alone matches only exactly. Raises :class:`ChordError` if ``chord`` or an extra is malformed.
+    key, Alt+F2, Ctrl+Alt+T, every chord with Super (the shell's own: overview, app grid, lock,
+    ``Super+1`` starts the first favourite), the Print key (the shell's screenshot tool) and the
+    default emergency-stop chords. With Ctrl or Alt a key must be an ASCII character or a name:
+    on a layout with another alphabet, its letters sit on the same physical keys as ``t``.
+    ``extra`` (``[policy] extra_forbidden_chords``) and ``stop`` (the configured stop hotkeys)
+    only add to these. More keys or modifiers on top of a forbidden combination do not escape
+    it. Raises :class:`ChordError` if ``chord`` or an extra is malformed.
     """
     target = _chord(chord)
-    if "alt" in target.modifiers and "sysrq" in target.keys:
+    if "super" in target.modifiers or "sysrq" in target.keys:
+        return True
+    if target.modifiers & {"ctrl", "alt"} and not all(key.isascii() for key in target.keys):
         return True
     if any(_VT_KEY.fullmatch(key) for key in target.keys):
         return True
@@ -261,14 +266,40 @@ def is_sensitive_window(window: WindowInfo) -> bool:
     )
 
 
-# Plain substrings, no word boundaries: "PINcode" or "pin_field" must match too, and a false
-# positive only blocks typing. "contrasena" covers Spanish written without the tilde.
-_SENSITIVE_LABEL = r"password|passphrase|contraseña|contrasena|clave|PIN|OTP|2FA|token|secret"
+# Plain substrings: "my_password_field" must match too, and a false positive only blocks typing.
+# "contrasena" covers Spanish written without the tilde. PIN and OTP are the exception: as bare
+# substrings they hit "Shipping address", "Opinion" or "Footprint", so they must stand alone
+# (no letter before or after, except as in "PINcode").
+_SENSITIVE_LABELS: tuple[str, ...] = (
+    r"password|passphrase|contraseña|contrasena|clave|2FA|token|secret",
+    r"(?<![^\W\d_])(?:PIN|OTP)(?:[\s_-]*(?:code|number|pad))?(?![^\W\d_])",
+    r"pass[\s_-]*code",
+    r"api[\s_-]*key",
+    r"private[\s_-]*key",
+    r"credential",
+    r"credencial",
+    r"one[\s_-]*time",
+    r"verification[\s_-]*code",
+    r"security[\s_-]*code",
+    r"auth(?:entication|enticator)?[\s_-]*code",
+    r"c[óo]digo[\s_-]*(?:de[\s_-]*)?(?:verificaci[óo]n|seguridad|autenticaci[óo]n|un[\s_-]*solo[\s_-]*uso)",
+    r"\bcvv2?\b",
+    r"\bcvc2?\b",
+    r"card[\s_-]*(?:number|no\b|num\b)",
+    r"credit[\s_-]*card",
+    r"n[úu]mero[\s_-]*de[\s_-]*(?:la[\s_-]*)?tarjeta",
+    r"tarjeta[\s_-]*de[\s_-]*(?:cr[ée]dito|d[ée]bito)",
+    r"\biban\b",
+    r"seed[\s_-]*phrase",
+    r"recovery[\s_-]*(?:key|code|phrase)",
+    r"c[óo]digo[\s_-]*de[\s_-]*recuperaci[óo]n",
+)
+"""English and Spanish names of fields that hold secrets (case-insensitive)."""
 
 
 @lru_cache(maxsize=32)
 def _compile(patterns: tuple[str, ...]) -> re.Pattern[str]:
-    return re.compile("|".join(f"(?:{p})" for p in (_SENSITIVE_LABEL, *patterns)), re.IGNORECASE)
+    return re.compile("|".join(f"(?:{p})" for p in (*_SENSITIVE_LABELS, *patterns)), re.IGNORECASE)
 
 
 def is_sensitive_label(text: str, extra_patterns: Sequence[str] = ()) -> bool:

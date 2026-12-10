@@ -106,6 +106,8 @@ _A11Y_DOWN: Final = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
 """Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
 RECHECK_AFTER_S: Final = 0.1
 """Longest wait between the checks on an ``into`` target and the insert without redoing them."""
+_PROBES: Final = ((0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8))
+"""Points of a window, as fractions of its size, tried to see whether anything covers it."""
 BEFORE_READ_CAP_S: Final = 2.0
 """Longest the tree read before the first step may take: a slow app must not stall the batch."""
 MAX_OFFSET: Final = 1_000_000
@@ -967,11 +969,28 @@ class App:
             raise GlasshandError(ErrorCode.STOPPED, STOPPED_MESSAGE)
         return state
 
-    def _check_still(self, xid: int) -> bool:
-        """Per-character check while typing: gates 1-2, then the focused window."""
+    def _check_still(self, window: WindowSnapshot) -> bool:
+        """Per-character check while typing: gates 1-2, then the focused window, uncovered."""
         if self._guardian_state().user_active:
             raise GlasshandError(ErrorCode.USER_ACTIVE, USER_ACTIVE_MESSAGE)
-        return self._s.desktop.active_xid() == xid
+        return self._s.desktop.active_xid() == window.xid and self._uncovered(window)
+
+    def _uncovered(self, window: WindowSnapshot) -> bool:
+        """Whether some part of ``window`` is on top of the screen, so it can get the keys.
+
+        While gnome-shell is modal (polkit and keyring prompts, the run dialog, the overview)
+        ``_NET_ACTIVE_WINDOW`` still names the application below, but every key goes to the
+        shell, whose input window then covers the whole screen. That is what X has on top at
+        every point of the application's window. Pointer targets are checked the same way.
+        """
+        desktop = self._s.desktop
+        own, g = desktop.top_level_of(window), window.geometry
+        layout = desktop.layout()
+        for fx, fy in _PROBES:
+            x, y = g.x + int(g.width * fx), g.y + int(g.height * fy)
+            if layout.classify(x, y) != OFF_SCREEN and desktop.top_level_at(x, y) == own:
+                return own is not None
+        return False
 
     async def _check_unlocked(self) -> None:
         if await self._s.screen_locked():
@@ -1244,7 +1263,8 @@ class _Batch:
         tree = await read(window, self._s.desktop.title(window) or None)
         found = find_node(tree, ref)
         node, ancestors = found if found is not None else (None, ())
-        verdict = classify(node, ancestors, window.info)
+        patterns = self._s.config.policy.extra_sensitive_patterns
+        verdict = classify(node, ancestors, window.info, patterns)
         if verdict.sensitive or node is None:
             reason = verdict.reason or "unknown"
             raise GlasshandError(
@@ -1376,12 +1396,16 @@ class _Batch:
                     ErrorCode.PASSWORD_FIELD,
                     f"the focused field of {window.id} is sensitive ({verdict.reason}){done}",
                 )
-            return
-        if not app.type_without_a11y:
+        elif not app.type_without_a11y:
             raise GlasshandError(
                 ErrorCode.A11Y_UNAVAILABLE,
                 f"cannot classify the focused field of {app.name} without AT-SPI; "
                 "typing needs type_without_a11y in the config",
+            )
+        if not self._app._uncovered(window):
+            raise GlasshandError(
+                ErrorCode.APP_NOT_ALLOWED,
+                f"something covers {window.id}, perhaps a system dialog; keys would go there",
             )
 
     def _require_allowed(self, window: WindowSnapshot) -> AppConfig:
@@ -1521,13 +1545,12 @@ class _Batch:
         window, app = gate.window, gate.app
         assert window is not None  # noqa: S101 - set by the policy stage
         assert app is not None  # noqa: S101 - set by the policy stage
-        xid = window.xid
         self._s.keyboard.check_text(text)  # UNMAPPABLE_CHAR before any key goes down
         for start in range(0, len(text), CHUNK_CHARS):
             await self._check_element(window, app, start)
             self._s.keyboard.type_text(
                 text[start : start + CHUNK_CHARS],
-                lambda: self._app._check_still(xid),
+                lambda: self._app._check_still(window),
                 before_chunk=self._pace,
             )
 

@@ -65,6 +65,7 @@ class FNode:
     extents: tuple[int, int, int, int] = (0, 0, 10, 10)
     text: str = ""
     value: float = 0.0
+    labels: tuple[str, ...] = ()
 
 
 class Clock:
@@ -157,6 +158,8 @@ class FakeBus:
             return [Variant("s", node.name)]
         if member == "Get" and body[1] == "CurrentValue":
             return [Variant("d", node.value)]
+        if member == "GetRelationSet":
+            return [[[2, [[dest, label] for label in node.labels]]] if node.labels else []]
         if member == "GetText":
             return [node.text]
         if member == "GetExtents":
@@ -790,3 +793,69 @@ def test_a_child_whose_role_cannot_be_read_is_not_a_frame() -> None:
     bus = two_frames()
     bus.fail[("/g", "GetRole")] = err(ErrorCode.STALE_ID)
     assert (read(bus).root or pytest.fail("no root")).ref == (BUS, "/f")
+
+
+# ---- labelled-by ---------------------------------------------------------------------------------
+
+
+def labelled(text: str) -> FakeBus:
+    return FakeBus({"/n": FNode("text", text="t", labels=("/l",)), "/l": FNode("label", text)})
+
+
+def test_an_unnamed_field_takes_the_name_of_its_label() -> None:
+    node = raw()
+    node.name = ""
+    assert enrich(labelled("Full name"), node).name == "Full name"
+    assert node.value == "t"
+
+
+def test_a_named_field_gets_its_label_as_description() -> None:
+    node = enrich(labelled("Full name"), raw())
+    assert (node.name, node.description) == ("n", "Full name")
+    same = raw()
+    same.name = "Full name"
+    assert enrich(labelled("Full name"), same).description == ""
+
+
+@pytest.mark.parametrize("name", ["", "n"])
+def test_the_text_of_a_field_labelled_as_a_secret_is_never_read(name: str) -> None:
+    bus = labelled("Password:")
+    node = raw()
+    node.name = name
+    assert enrich(bus, node).value is None
+    assert not bus.members("GetText")
+
+
+def test_configured_patterns_also_keep_text_unread() -> None:
+    bus = FakeBus({"/n": FNode("text", text="t")})
+
+    async def run() -> None:
+        await _enrich(_Reader(bus, 1e9, lambda: 0.0, ("^n$",)), raw())
+
+    asyncio.run(run())
+    assert not bus.members("GetText")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [],
+        ["odd"],
+        [[]],
+        [["odd"]],
+        [[[1, [[BUS, "/l"]]]]],  # LABEL_FOR
+        [[[2, "odd"]]],
+        [[[2, [[":1.99", "/l"]]]]],  # another application's label is never read
+    ],
+)
+def test_odd_relations_give_no_label(reply: list[Any]) -> None:
+    bus = labelled("Password:")
+    bus.replies[("/n", "GetRelationSet")] = reply
+    node = enrich(bus, raw())
+    assert (node.name, node.description, node.value) == ("n", "", "t")
+
+
+def test_a_failing_relation_set_leaves_the_field_as_it_is() -> None:
+    bus = labelled("Full name")
+    bus.fail[("/n", "GetRelationSet")] = err(ErrorCode.A11Y_UNAVAILABLE)
+    assert enrich(bus, raw()).description == ""

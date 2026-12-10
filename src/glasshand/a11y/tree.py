@@ -11,7 +11,8 @@ Reads are bounded: a node cap and a total time budget. When either runs out the 
 was read so far with ``partial=True``; a partial read never raises. Text and values are read only
 for showing nodes that are editable or focused, and never for a password node (role
 ``password text`` or a state of that name): its content is not requested at all (THREAT_MODEL.md
-§5.4).
+§5.4). The names of a field's ``LABELLED_BY`` labels become its name (or join its description), so
+a field that only a sibling label identifies is recognised, as a secret too.
 
 The bulk path is ``org.a11y.atspi.Cache.GetItems`` (one call for the whole application); an
 application without a cache is walked breadth-first with per-node calls.
@@ -22,7 +23,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -59,6 +60,10 @@ _ATSPI_PREFIX = "org.a11y.atspi."
 _ACCESSIBLE = "org.a11y.atspi.Accessible"
 _COMPONENT = "org.a11y.atspi.Component"
 _TEXT = "org.a11y.atspi.Text"
+_LABELLED_BY = 2
+"""``ATSPI_RELATION_LABELLED_BY``."""
+_MAX_LABELS = 4
+"""Labels read per field."""
 _VALUE = "org.a11y.atspi.Value"
 _CACHE = "org.a11y.atspi.Cache"
 _CACHE_PATH = "/org/a11y/atspi/cache"
@@ -175,8 +180,16 @@ class _Raw:
 class _Reader:
     """Budgeted, concurrency-limited access to the bus for one read."""
 
-    def __init__(self, bus: TreeBus, deadline: float, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        bus: TreeBus,
+        deadline: float,
+        clock: Callable[[], float],
+        secret_labels: Sequence[str] = (),
+    ) -> None:
         self._bus = bus
+        self.secret_labels = secret_labels
+        """Configured ``extra_sensitive_patterns``: fields so named are never read."""
         self._deadline = deadline
         self._clock = clock
         self._sem = asyncio.Semaphore(_CONCURRENCY)
@@ -222,16 +235,20 @@ async def read_tree(  # noqa: PLR0913 - one read: window, title, and the two bud
     title: str | None = None,
     max_nodes: int = DEFAULT_MAX_NODES,
     view_timeout_s: float = DEFAULT_VIEW_TIMEOUT_S,
+    secret_labels: Sequence[str] = (),
     clock: Callable[[], float] = time.monotonic,
 ) -> A11yTree:
     """Read the accessibility tree of ``window``.
 
     ``title`` (the window title, when the caller may know it) only breaks ties between frames
-    whose extents match equally well. ``A11Y_UNAVAILABLE`` when the window's process is not on
+    whose extents match equally well. ``secret_labels`` (the configured sensitive patterns) name
+    more fields whose text must not be read.
+
+    ``A11Y_UNAVAILABLE`` when the window's process is not on
     the bus or no frame matches; ``TIMEOUT`` when the budget ran out before the application was
     identified. Once the frame is found, running out of budget or nodes gives ``partial=True``.
     """
-    reader = _Reader(bus, clock() + view_timeout_s, clock)
+    reader = _Reader(bus, clock() + view_timeout_s, clock, secret_labels)
     app = await _find_app(bus, reader, window)
     app_ref: ObjectRef = (app.bus_name, app.path)
     frame = await _find_frame(reader, app, window, title)
@@ -548,10 +565,11 @@ async def _enrich(reader: _Reader, raw: _Raw) -> None:
             raw.extents = await _read_extents(reader, raw.ref)
     if _PASSWORD in (raw.role, *raw.states):
         return
-    if is_sensitive_label(raw.name) or is_sensitive_label(raw.description):
-        return  # defence in depth: a secret field that does not say so by role (GTK4 did not)
     if _EDITABLE not in raw.states and _FOCUSED not in raw.states:
         return
+    await _add_labels(reader, raw)
+    if any(is_sensitive_label(text, reader.secret_labels) for text in (raw.name, raw.description)):
+        return  # defence in depth: a secret field that does not say so by role (GTK4 did not)
     try:
         if "Text" in raw.interfaces:
             body = await reader.call(
@@ -565,6 +583,36 @@ async def _enrich(reader: _Reader, raw: _Raw) -> None:
             raw.value = str(getattr(body[0], "value", body[0]))[:MAX_VALUE_CHARS]
     except (_OutOfBudget, GlasshandError, IndexError):
         pass
+
+
+async def _add_labels(reader: _Reader, raw: _Raw) -> None:
+    """Fold the names of the labels of ``raw`` into its name, or its description if it has one."""
+    try:
+        body = await reader.call(raw.ref[0], raw.ref[1], _ACCESSIBLE, "GetRelationSet")
+        names = [
+            _text(
+                await reader.call(ref[0], ref[1], _PROPERTIES, "Get", "ss", [_ACCESSIBLE, "Name"])
+            )
+            for ref in _labels_of(body, raw.ref[0])
+        ]
+    except (_OutOfBudget, GlasshandError):
+        return
+    label = " ".join(name.strip() for name in names if name.strip())
+    if not raw.name.strip():
+        raw.name = label
+    elif label not in raw.name:
+        raw.description = f"{raw.description} {label}".strip()
+
+
+def _labels_of(body: list[Any], bus_name: str) -> list[ObjectRef]:
+    """The ``LABELLED_BY`` targets of a ``GetRelationSet`` reply, ``a(ua(so))``, on this bus."""
+    if not body or not isinstance(body[0], list):
+        return []
+    refs: list[ObjectRef] = []
+    for entry in body[0]:
+        if isinstance(entry, list | tuple) and len(entry) == 2 and entry[0] == _LABELLED_BY:  # noqa: PLR2004
+            refs.extend(_same_bus_refs([entry[1]], bus_name))
+    return refs[:_MAX_LABELS]
 
 
 async def _read_extents(reader: _Reader, ref: ObjectRef) -> tuple[int, int, int, int] | None:

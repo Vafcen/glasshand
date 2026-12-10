@@ -7,20 +7,18 @@ is sensitive; every doubt is sensitive too (fail closed):
 * the window is sensitive (``policy.is_sensitive_window``: polkit/gcr prompters, ``pinentry``,
   askpass, password managers, shell modals);
 * the role is ``password text`` or the node has a state of that name (§5.4 item 1);
-* the node's name or description, or that of an ancestor, matches ``policy.is_sensitive_label``
-  plus the extra patterns below (English and Spanish; API key, CVV, card number, OTP codes,
-  §5.4 item 2). Top-level roles (frame, window, application, documents) are not searched: a
-  document called "passwords.txt" must not block typing in its editor;
+* the node's name, label or description, or that of an ancestor, matches
+  ``policy.is_sensitive_label`` or a configured ``extra_sensitive_patterns`` (§5.4 item 2).
+  Top-level roles (frame, window, application, documents) are not searched: a document called
+  "passwords.txt" must not block typing in its editor;
 * the role is ``terminal`` and its visible text ends in, or contains, a password prompt, or the
   text could not be read in full (§5.4 item 4; terminals are never allowlisted, this is defence
   in depth);
 * the role or the states could not be read, the node is defunct or stale, or there is no node
   at all (§5.4 "fail closed"), reason ``UNKNOWN``.
 
-Labelled-by relations are not in ``A11yNode`` (the tree reader does not read ``GetRelationSet``),
-so a field that is only named by a sibling ``label`` is caught by its own name or its ancestors'
-only. Reading ``LABELLED_BY`` is a follow-up; until then GTK entries without their own accessible
-name and without a sensitive role or ancestor are not detected by label.
+The tree reader folds the names of a field's ``LABELLED_BY`` labels into its name or description,
+so a field named only by a sibling label is caught too.
 
 ``classify_tree`` picks the focused node(s) of an ``A11yTree`` and classifies each; no focused
 node, an unreadable root, or a partial tree whose focused node may have unread children is
@@ -87,40 +85,11 @@ _TOP_LEVEL_ROLES = frozenset(
 )
 """Ancestors whose names are document or window titles, not field labels."""
 
-# Added to ``policy``'s built-in label pattern (password, passphrase, contraseña, clave, PIN, OTP,
-# 2FA, token, secret). Substrings on purpose: a false positive only blocks typing.
-_EXTRA_LABELS: tuple[str, ...] = (
-    r"pass[\s_-]*code",
-    r"api[\s_-]*key",
-    r"private[\s_-]*key",
-    r"credential",
-    r"credencial",
-    r"one[\s_-]*time",
-    r"verification[\s_-]*code",
-    r"security[\s_-]*code",
-    r"auth(?:entication|enticator)?[\s_-]*code",
-    r"c[óo]digo[\s_-]*(?:de[\s_-]*)?(?:verificaci[óo]n|seguridad|autenticaci[óo]n|un[\s_-]*solo[\s_-]*uso)",
-    r"\bcvv2?\b",
-    r"\bcvc2?\b",
-    r"card[\s_-]*(?:number|no\b|num\b)",
-    r"credit[\s_-]*card",
-    r"n[úu]mero[\s_-]*de[\s_-]*(?:la[\s_-]*)?tarjeta",
-    r"tarjeta[\s_-]*de[\s_-]*(?:cr[ée]dito|d[ée]bito)",
-    r"\biban\b",
-    r"seed[\s_-]*phrase",
-    r"recovery[\s_-]*(?:key|code|phrase)",
-    r"c[óo]digo[\s_-]*de[\s_-]*recuperaci[óo]n",
-)
-
 # A password prompt at the end of a line (THREAT_MODEL.md §5.4 item 4), plus sudo's own form.
 _TERMINAL_PROMPT = re.compile(
     r"(?:password|passphrase|contraseña|contrasena)[^\n]*:\s*$|\[sudo\][^\n]*:",
     re.IGNORECASE | re.MULTILINE,
 )
-
-
-def _label_hit(text: str) -> bool:
-    return bool(text) and is_sensitive_label(text, _EXTRA_LABELS)
 
 
 def _terminal_verdict(node: A11yNode) -> Sensitivity:
@@ -133,11 +102,13 @@ def _terminal_verdict(node: A11yNode) -> Sensitivity:
     return NOT_SENSITIVE
 
 
-def _name_hit(node: A11yNode) -> bool:
-    return _label_hit(node.name) or _label_hit(node.description)
+def _name_hit(node: A11yNode, patterns: Sequence[str]) -> bool:
+    return is_sensitive_label(node.name, patterns) or is_sensitive_label(node.description, patterns)
 
 
-def _node_verdict(node: A11yNode, ancestors: Sequence[A11yNode]) -> Sensitivity:
+def _node_verdict(
+    node: A11yNode, ancestors: Sequence[A11yNode], patterns: Sequence[str]
+) -> Sensitivity:
     """The verdict for a node of a non-sensitive window."""
     if node.role == _PASSWORD:
         return Sensitivity(Reason.PASSWORD_ROLE)
@@ -145,20 +116,28 @@ def _node_verdict(node: A11yNode, ancestors: Sequence[A11yNode]) -> Sensitivity:
         return Sensitivity(Reason.PASSWORD_STATE)
     if node.role in _UNREADABLE_ROLES or not node.states or node.states & _DEAD_STATES:
         return UNKNOWN
-    if _name_hit(node) or any(
-        _name_hit(ancestor) for ancestor in ancestors if ancestor.role not in _TOP_LEVEL_ROLES
+    if _name_hit(node, patterns) or any(
+        _name_hit(ancestor, patterns)
+        for ancestor in ancestors
+        if ancestor.role not in _TOP_LEVEL_ROLES
     ):
         return Sensitivity(Reason.LABEL)
     return _terminal_verdict(node) if node.role == _TERMINAL else NOT_SENSITIVE
 
 
 def classify(
-    node: A11yNode | None, ancestors: Sequence[A11yNode], window_info: WindowInfo
+    node: A11yNode | None,
+    ancestors: Sequence[A11yNode],
+    window_info: WindowInfo,
+    patterns: Sequence[str] = (),
 ) -> Sensitivity:
-    """Classify ``node`` (``None`` = target missing) below ``ancestors`` (root first)."""
+    """Classify ``node`` (``None`` = target missing) below ``ancestors`` (root first).
+
+    ``patterns`` are the configured ``extra_sensitive_patterns``; they only add.
+    """
     if is_sensitive_window(window_info):
         return Sensitivity(Reason.WINDOW)
-    return UNKNOWN if node is None else _node_verdict(node, ancestors)
+    return UNKNOWN if node is None else _node_verdict(node, ancestors, patterns)
 
 
 def _focused_paths(root: A11yNode) -> Iterator[tuple[A11yNode, tuple[A11yNode, ...]]]:
@@ -172,7 +151,9 @@ def _focused_paths(root: A11yNode) -> Iterator[tuple[A11yNode, tuple[A11yNode, .
         stack.extend((child, below) for child in node.children)
 
 
-def classify_tree(tree: A11yTree, window_info: WindowInfo) -> Sensitivity:
+def classify_tree(
+    tree: A11yTree, window_info: WindowInfo, patterns: Sequence[str] = ()
+) -> Sensitivity:
     """Classify the focused element(s) of ``tree``; sensitive if any one is, or none is found.
 
     A partial tree is only trusted for a focused node whose children were all read.
@@ -181,7 +162,7 @@ def classify_tree(tree: A11yTree, window_info: WindowInfo) -> Sensitivity:
     if not focused:  # unreadable root, or the focus is not in what was read
         return classify(None, (), window_info)
     for node, ancestors in focused:
-        verdict = classify(node, ancestors, window_info)
+        verdict = classify(node, ancestors, window_info, patterns)
         if verdict.sensitive:
             return verdict
         if tree.partial and len(node.children) < node.child_count:
@@ -195,16 +176,24 @@ Classifier = Callable[[WindowSnapshot], Awaitable[Sensitivity | None]]
 _UNAVAILABLE = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
 
 
-def make_classifier(bus: TreeBus) -> Classifier:
-    """A classifier that reads the window's tree over ``bus`` (one bounded read per call)."""
+def make_classifier(
+    bus: TreeBus,
+    patterns: Sequence[str] = (),
+    title: Callable[[WindowSnapshot], str | None] = lambda _window: None,
+) -> Classifier:
+    """A classifier that reads the window's tree over ``bus`` (one bounded read per call).
+
+    ``patterns`` are the configured ``extra_sensitive_patterns``. ``title`` tells apart two
+    windows of one application with the same size; it is only asked for allowed windows.
+    """
 
     async def classify_window(window: WindowSnapshot) -> Sensitivity | None:
         try:
-            tree = await read_tree(bus, window)
+            tree = await read_tree(bus, window, title=title(window), secret_labels=patterns)
         except GlasshandError as exc:
             if exc.code in _UNAVAILABLE:
                 return None
             raise
-        return classify_tree(tree, window.info)
+        return classify_tree(tree, window.info, patterns)
 
     return classify_window

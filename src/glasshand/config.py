@@ -306,10 +306,14 @@ def _parse_app(name: str, entry: object) -> AppConfig:
     if not isinstance(flag, bool):
         msg = f"{where} type_without_a11y must be a boolean"
         raise ConfigError(msg)
-    if flag and _is_terminal(wm_class, exe, launch[0]):
+    # A window's executable is compared with its symlinks resolved, as /proc/<pid>/exe is.
+    real_exe = os.path.realpath(exe)
+    if flag and (_is_terminal(wm_class, exe, launch[0]) or _is_terminal("", real_exe, "")):
         msg = f"{where} is a terminal; type_without_a11y is never allowed for terminals"
         raise ConfigError(msg)
-    return AppConfig(name=name, wm_class=wm_class, exe=exe, launch=launch, type_without_a11y=flag)
+    return AppConfig(
+        name=name, wm_class=wm_class, exe=real_exe, launch=launch, type_without_a11y=flag
+    )
 
 
 def _is_terminal(wm_class: str, exe: str, argv0: str) -> bool:

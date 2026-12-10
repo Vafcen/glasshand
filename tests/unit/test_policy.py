@@ -152,6 +152,20 @@ FORBIDDEN = [
     "win",
     "Meta",
     "Windows",
+    # any chord with Super, and the shell's screenshot key
+    "super+a",
+    "super+1",
+    "super+shift",
+    "Print",
+    "ctrl+Print",
+    # a forbidden chord with one more key: all keys of a chord go down together
+    "ctrl+alt+t+x",
+    "ctrl+alt+a+F3",
+    "alt+x+F2",
+    "ctrl+alt+shift+x+Pause",
+    # a letter of another alphabet may sit on the physical "t" key
+    "ctrl+alt+\u0435",
+    "ctrl+\u00f1",
     # emergency hotkeys
     "ctrl+alt+shift+Pause",
     "Ctrl+Alt+Shift+Break",
@@ -181,10 +195,6 @@ def test_forbidden_builtin(chord: str) -> None:
         "ctrl+F1",
         "alt+F1",
         "alt+F3",
-        "ctrl+Print",
-        "super+a",
-        "super+shift",
-        "super+ctrl",
         "alt+l",
         "ctrl+t",
         "alt+t",
@@ -289,6 +299,10 @@ def test_ordinary_windows_not_sensitive(window: WindowInfo) -> None:
         "PIN",
         "Enter PIN",
         "pin code",
+        "PINcode",
+        "pin_field",
+        "Your PIN:",
+        "SMS-OTP",
         "OTP",
         "One-time OTP code",
         "2FA code",
@@ -304,7 +318,23 @@ def test_sensitive_labels(label: str) -> None:
 
 @pytest.mark.parametrize(
     "label",
-    ["", "Name", "Search", "Email address", "Username", "Buscar", "Nombre", "Document body"],
+    [
+        "",
+        "Name",
+        "Search",
+        "Email address",
+        "Username",
+        "Buscar",
+        "Nombre",
+        "Document body",
+        "Shipping address",
+        "Opini\u00f3n",
+        "Opinion",
+        "Spin",
+        "Footprint",
+        "Laptop",
+        "Pinned tabs",
+    ],
 )
 def test_non_sensitive_labels(label: str) -> None:
     assert not is_sensitive_label(label)

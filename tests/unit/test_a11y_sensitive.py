@@ -253,15 +253,27 @@ def snapshot() -> WindowSnapshot:
 def test_make_classifier_reads_and_classifies(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
 
-    async def fake_read(bus: object, window: WindowSnapshot) -> A11yTree:
-        seen.append((bus, window.xid))
+    async def fake_read(bus: object, window: WindowSnapshot, **kwargs: Any) -> A11yTree:
+        seen.append((bus, window.xid, kwargs))
         return tree_of(window_tree(node("password text", "")))
 
     monkeypatch.setattr("glasshand.a11y.sensitive.read_tree", fake_read)
     bus = object()
-    verdict = asyncio.run(run(make_classifier(bus)(snapshot())))  # type: ignore[arg-type]
+    classifier = make_classifier(bus, ("geheim",), lambda _w: "Doc")  # type: ignore[arg-type]
+    verdict = asyncio.run(run(classifier(snapshot())))
     assert verdict is not None and verdict.sensitive
-    assert seen == [(bus, 7)]
+    assert seen == [(bus, 7, {"title": "Doc", "secret_labels": ("geheim",)})]
+
+
+def test_make_classifier_applies_the_configured_patterns(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_read(bus: object, window: WindowSnapshot, **kwargs: Any) -> A11yTree:
+        return tree_of(window_tree(node(name="Geheimnis", states=OK_STATES | {"focused"})))
+
+    monkeypatch.setattr("glasshand.a11y.sensitive.read_tree", fake_read)
+    plain = make_classifier(object())  # type: ignore[arg-type]
+    strict = make_classifier(object(), ("geheim",))  # type: ignore[arg-type]
+    assert asyncio.run(run(plain(snapshot()))) == NOT_SENSITIVE
+    assert asyncio.run(run(strict(snapshot()))) == Sensitivity(Reason.LABEL)
 
 
 @pytest.mark.parametrize(
@@ -275,7 +287,7 @@ def test_make_classifier_reads_and_classifies(monkeypatch: pytest.MonkeyPatch) -
 def test_make_classifier_maps_unavailable_to_none(
     monkeypatch: pytest.MonkeyPatch, code: ErrorCode, unavailable: bool
 ) -> None:
-    async def fail(bus: object, window: WindowSnapshot) -> A11yTree:
+    async def fail(bus: object, window: WindowSnapshot, **kwargs: Any) -> A11yTree:
         raise GlasshandError(code, "x")
 
     monkeypatch.setattr("glasshand.a11y.sensitive.read_tree", fail)

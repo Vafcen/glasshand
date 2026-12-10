@@ -88,8 +88,8 @@ Mitigations:
 
 Detection, any match = sensitive:
 1. AT-SPI role `PASSWORD_TEXT` (GTK3/GTK4 password entries, Firefox/Chromium `input type=password`).
-2. Name/label/description of the field or its labelling element matching `password|passphrase|contraseña|clave|PIN|OTP|2FA|token|secret` (case-insensitive, multilingual list in config).
-3. Sensitive windows by WM_CLASS/executable: `gcr-prompter` (keyring), polkit agents, `pinentry*`, `ssh-askpass`, password managers (KeePassXC, Bitwarden, 1Password), and gnome-shell modal dialogs (polkit/keyring prompts are shell modals: typing while gnome-shell holds a modal grab is refused).
+2. Name/label/description of the field, of its labelling elements (`LABELLED_BY`) or of an ancestor, matching `password|passphrase|contraseña|clave|PIN|OTP|2FA|token|secret` and similar names (API key, card number, verification code…; `security/policy.py`). Case-insensitive, English and Spanish; `[policy] extra_sensitive_patterns` adds to it. PIN and OTP must stand alone, so that "Shipping" or "Opinion" do not match.
+3. Sensitive windows by WM_CLASS/executable: `gcr-prompter` (keyring), polkit agents, `pinentry*`, `ssh-askpass`, password managers (KeePassXC, Bitwarden, 1Password), and gnome-shell modal dialogs. Polkit and keyring prompts, the run dialog and the overview are drawn by the shell: `_NET_ACTIVE_WINDOW` still names the application below, but every key goes to the shell. While the shell is modal its input window covers the whole screen, so a key is sent only if some point of the focused window is what X has on top there; checked before every chord and every typed character.
 4. Terminals are not in the allowlist; as defence in depth, if one is ever added, for role `TERMINAL` the last visible lines are read via the Text interface; a prompt matching `(password|passphrase|contraseña)[^\n]*:\s*$` blocks typing.
 5. Lock screen active → all input and screenshots refused.
 
@@ -104,7 +104,7 @@ Policy:
 1. **Default deny.** Allowed = WM_CLASS match **and** executable path match (`/proc/<pid>/exe`, PID from the X-Resource extension `XResQueryClientIds`, which the X server derives from the socket peer; if it is missing or disagrees with `_NET_WM_PID` → not allowed). Initial allowlist: gedit, gnome-text-editor, Firefox (DESIGN.md §9). Nautilus (file deletion, launching files) and terminals (equivalent to a shell) are excluded.
 2. Checked for: the focused window before `type`/`key`, the window under the target point before `click`/`scroll`/`drag` (both ends; points in dead zones between monitors → `OFF_SCREEN`), the window of any element id, `focus` targets, `screenshot` windows.
 3. Full-screen screenshots mask non-allowed windows; `windows` hides their titles.
-4. **Forbidden chords** (config can only add): Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1–F12, Alt+SysRq combos, Super+L, Alt+F2 (run dialog), Ctrl+Alt+T (terminal), Super (alone, opens overview with search-and-run), both emergency hotkeys.
+4. **Forbidden chords** (config can only add): Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1–F12, Alt+SysRq combos, every chord with Super (overview, app grid, `Super+1` starts the first favourite), Alt+F2 (run dialog), Ctrl+Alt+T (terminal), Print, both emergency hotkeys. A chord that holds all the keys of a forbidden one is forbidden too (`ctrl+alt+t+x` presses `ctrl+alt+t` on the way).
 5. `launch` runs only argv from config; no agent-supplied arguments, no shell, environment reduced to a fixed set.
 6. No clipboard tool, no file tool, no shell tool. The bridge does not widen what the agent can reach beyond allowed GUIs.
 
@@ -152,6 +152,44 @@ Residual risk: inside an allowed app (Firefox especially) a steered agent can st
 ## 6. Residual risks (accepted)
 
 - Same-uid malware can do anything the bridge can; X11 offers no isolation.
+- Screenshots hide the windows of other applications, but not what gnome-shell draws itself (top bar, notifications, system dialogs) nor other applications' menus and tooltips, which are not in the window list. A notification with a one-time code can be in a screenshot.
+- Element ids act through the accessibility bus (`Action`, `EditableText`), so they reach an allowed window that is covered or on another workspace. They never reach a window that is not allowed.
+- The check for a modal shell relies on how mutter handles input (its input window covers the screen). It is tested with an imitation in Xvfb; on real GNOME it is item 10 of the manual checklist (QUALITY.md §6).
 - A steered agent can misuse allowed apps within the rules (§5.6).
 - Password detection is heuristic for custom widgets that do not expose `PASSWORD_TEXT`; fail-closed applies only when classification fails, not when it is wrong.
 - Simultaneous SIGKILL of both processes leaves keys down until the next start or `glasshand release` (window: one step, typically < 50 ms).
+
+## 7. Review against the code (phase 4)
+
+Every mitigation, where it is implemented and what tests it. "CI" marks tests that run only in the isolated integration job.
+
+| Mitigation | Code | Tests |
+|---|---|---|
+| §5.1 paired release, no API that holds keys | `input/keyboard.py` `_held`, `input/pointer.py` | `test_keyboard.py`, `test_pointer.py`, CI `test_keyboard_xvfb.py`, `test_pointer_xvfb.py` |
+| §5.1 journal before action, release on any worker end, watchdog | `guardian/journal.py`, `guardian/supervisor.py` | `test_journal.py`, `test_supervisor.py`, `test_supervisor_processes.py`, CI `regression/test_no_stuck_keys.py` |
+| §5.1 startup cleanup and `release` | `guardian/cleanup.py` | `test_cleanup.py`, CI `test_release_xvfb.py` |
+| §5.2 never write accessibility settings | no such code; `a11y/bus.py` refuses every `Set*` member | `regression/test_no_a11y_toggle.py`, `test_a11y_guard.py`, the D-Bus session guard in `tests/conftest.py` (CI, every run) |
+| §5.2 screen-reader tripwire | `a11y/bus.py` | `test_a11y_bus.py`, CI `test_a11y_tripwire_session.py` |
+| §5.3 hotkey, stop file, latch | `guardian/hotkey.py`, `guardian/stopfile.py`, `server/app.py` `_guardian_state` | `test_hotkey.py`, `test_stopfile.py`, `test_app.py`, CI `test_stop_xvfb.py` |
+| §5.3 user priority | `guardian/activity.py` | `test_activity.py`, CI `test_activity_xvfb.py` |
+| §5.4 sensitive fields and windows | `a11y/sensitive.py`, `security/policy.py`, `a11y/tree.py` (never reads the text of a secret field) | `test_a11y_sensitive.py`, `test_policy.py`, `test_a11y_tree.py`, CI `test_a11y_sensitive_session.py`, `test_a11y_actions_session.py` |
+| §5.4 modal shell | `server/app.py` `_uncovered` | `test_app.py`, CI `test_covered_window_session.py` |
+| §5.4 lock screen | `x11/windows.py` `screen_locked`, `server/app.py` `_check_live` | `test_windows.py`, `test_app.py` |
+| §5.5 allowlist | `security/policy.py` `check_window`, `x11/connection.py` (X-Resource PID), `config.py` | `test_policy.py`, `test_config.py`, CI `test_windows_xvfb.py` |
+| §5.5 pointer targets | `server/app.py` `_pointer_targets` | `test_app.py`, CI `test_mcp_e2e_xvfb.py` |
+| §5.5 masked screenshots | `x11/capture.py` | `test_capture.py`, CI `test_capture_xvfb.py` |
+| §5.5 forbidden chords | `security/policy.py` `is_forbidden` | `test_policy.py` |
+| §5.5 fixed `launch` | `server/launch.py` | `test_launch.py`, CI `test_launch_a11y_session.py` |
+| §5.6 sanitised view | `a11y/sanitize.py`, `a11y/view.py` | `test_a11y_sanitize.py`, `test_a11y_view.py`, CI `test_injection_drill_session.py` |
+| §5.7 audit log | `security/audit.py` | `test_audit.py` |
+| §5.8 limits and timeouts | `security/ratelimit.py`, `server/app.py`, `a11y/bus.py` | `test_ratelimit.py`, `test_app.py`, `test_fuzz.py` |
+| §5.9 no network | `security/nonet.py` | `test_nonet.py`, the network namespace of `scripts/ci-integration.sh` |
+| §5.10 supply chain | `uv.lock`, `.github/workflows/` | CI `security` and `semgrep` jobs, `test_release.py` |
+
+Found and fixed by this review:
+
+1. A forbidden chord could be sent with one more key in it (`ctrl+alt+t+x`), and `Super+<key>` chords were not forbidden.
+2. Nothing detected a modal shell: text could have gone to a polkit prompt or the run dialog while the application below was still the active window.
+3. `[policy] extra_sensitive_patterns` was validated but never applied.
+4. A field named only by its label (`LABELLED_BY`) was not recognised as a secret.
+5. Two windows of one application with the same size made typing impossible (no window could be matched), and an `exe` given through a symlink (`/snap/<name>/current/…`) never matched. Both failed closed.
