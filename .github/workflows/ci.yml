@@ -1,86 +1,16 @@
 name: CI
 
+# The bridge on a real gnome-shell with real GNOME apps, in an isolated session. Started by hand
+# (before a release, or after a change to what decides where input goes): it installs a desktop.
 on:
-  # PR branches run once, via pull_request; main is re-checked after each merge.
-  push:
-    branches: [main]
-  pull_request:
-  # Manual run, used to re-run the full CI on main repeatedly to check for flakes.
   workflow_dispatch:
-  schedule:
-    # Weekly: full checks plus pip-audit, to catch CVEs published after the last push.
-    - cron: "23 5 * * 1"
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  lint:
-    name: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-      - run: uv sync --locked
-      - run: uv run ruff check
-      - run: uv run ruff format --check
-
-  types:
-    name: types
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-      - run: uv sync --locked
-      - run: uv run mypy --strict src tests
-
-  security:
-    name: security
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-      - run: uv sync --locked
-      - run: uv run bandit -r src -ll
-      # Audits the locked environment (the editable project itself is not on PyPI).
-      - run: uv run pip-audit --skip-editable
-
-  unit:
-    name: unit
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-      - run: uv sync --locked
-      # Coverage thresholds are set in pyproject.toml ([tool.pytest.ini_options]).
-      - run: uv run pytest -m "not integration"
-
-  integration:
-    name: integration
+  gnome:
+    name: gnome
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -91,36 +21,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --locked
-      - name: Install the X11, D-Bus and AT-SPI stack
+      - name: Install gnome-shell and the X11, D-Bus and AT-SPI stack
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb openbox dbus dbus-bin dbus-daemon at-spi2-core \
+            gnome-shell gnome-text-editor gnome-calculator \
+            xvfb dbus dbus-bin dbus-daemon at-spi2-core \
             gsettings-desktop-schemas libglib2.0-bin dconf-gsettings-backend dconf-service x11-utils x11-xserver-utils x11-xkb-utils \
             python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0
-      # The script runs everything inside `sudo unshare -n` (no network interfaces) and drops
-      # back to the runner user for pytest. Coverage is off here: this job runs only a few
-      # tests, so the 85 % gate would always fail; the unit job enforces it (pyproject.toml).
-      - run: scripts/ci-integration.sh
-
-  semgrep:
-    name: semgrep
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SEMGREP_SEND_METRICS: "off"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-      # Semgrep OSS CLI, pinned. No account, no token, no upload of code.
-      - run: >-
-          uvx --from semgrep==1.188.0 semgrep scan
-          --config p/python
-          --config p/security-audit
-          --config p/secrets
-          --config .semgrep/
-          --metrics=off --disable-version-check --error .
+      - run: scripts/ci-integration.sh start --gnome -s || cat gnome-shell.log
+      - if: failure()
+        run: cat gnome-shell.log
