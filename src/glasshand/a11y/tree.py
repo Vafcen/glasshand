@@ -349,7 +349,7 @@ def _match_geometry(
     decorated frame are both acceptable, and so is the client rectangle without the invisible
     shadow margins of a client-side-decorated (GTK) window, ``_GTK_FRAME_EXTENTS``.
     """
-    wanted = [window.geometry, window.outer]
+    wanted = list(window.rects)
     if window.gtk_extents is not None:
         left, right, top, bottom = window.gtk_extents
         g = window.geometry

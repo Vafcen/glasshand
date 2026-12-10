@@ -107,12 +107,12 @@ OUTER = Geometry(1070, 397, 420, 630)  # with a title bar
     ],
 )
 def test_on_screen(frame: Any, expected: bool) -> None:
-    assert on_screen(frame, CLIENT, OUTER) is expected
+    assert on_screen(frame, (CLIENT, OUTER)) is expected
 
 
 def test_a_frame_at_the_origin_is_never_proof_of_screen_extents() -> None:
     at_origin = Geometry(0, 0, 420, 600)
-    assert not on_screen((0, 0, 420, 600), at_origin, at_origin)
+    assert not on_screen((0, 0, 420, 600), (at_origin,))
 
 
 MARGINS = (26, 26, 23, 29)

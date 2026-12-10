@@ -56,7 +56,7 @@ class FakeDisplay:
         self.closed = 0
         self.close_error: Exception | None = None
         self.extensions = {"XTEST"}
-        self._root = FakeRoot()
+        self._root: Any = FakeRoot()
 
     def screen(self) -> SimpleNamespace:
         return SimpleNamespace(root=self._root)
@@ -290,3 +290,93 @@ def test_only_facade_imports_xlib() -> None:
 def test_open_rejects_non_local_displays(display: str) -> None:
     with pytest.raises(ValueError, match="explicit local display"):
         XConnection.open(display)
+
+
+# -- grabs and menus ------------------------------------------------------------------------
+
+
+class GrabRoot(FakeRoot):
+    """A root whose never-mapped child answers grabs with fixed statuses."""
+
+    def __init__(self, keyboard: int, pointer: int) -> None:
+        self.answers = (keyboard, pointer)
+        self.created: list[tuple[Any, ...]] = []
+
+    def create_window(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+        self.created.append((args, kwargs))
+        return SimpleNamespace(
+            grab_keyboard=lambda *_args: self.answers[0],
+            grab_pointer=lambda *_args: self.answers[1],
+        )
+
+
+@pytest.mark.parametrize(
+    ("keyboard", "pointer", "grabbed"),
+    [
+        (X.GrabNotViewable, X.GrabNotViewable, False),
+        (X.AlreadyGrabbed, X.GrabNotViewable, True),
+        (X.GrabNotViewable, X.AlreadyGrabbed, True),
+        (X.GrabFrozen, X.GrabNotViewable, True),
+        (X.GrabSuccess, X.GrabNotViewable, True),  # cannot happen; fails closed
+    ],
+)
+def test_input_grabbed(keyboard: int, pointer: int, grabbed: bool) -> None:
+    fake = FakeDisplay()
+    fake._root = GrabRoot(keyboard, pointer)
+    conn, _ = make(fake)
+    assert conn.input_grabbed() is grabbed
+    assert conn.input_grabbed() is grabbed
+    (window,) = fake._root.created  # one window, for the whole connection
+    assert X.InputOnly in window[0]
+
+
+MENU, TOOLTIP, TYPE = 501, 502, 500
+
+
+class PopupWindow:
+    def __init__(self, xid: int, **attributes: Any) -> None:
+        self.id = xid
+        self.types = attributes.pop("types", (MENU,))
+        self.gone = attributes.pop("gone", False)
+        defaults = {
+            "override_redirect": True, "map_state": X.IsViewable, "win_class": X.InputOutput,
+        }  # fmt: skip
+        self.attributes = SimpleNamespace(**(defaults | attributes))
+
+    def get_attributes(self) -> SimpleNamespace:
+        if self.gone:
+            raise xerror.BadWindow(None, b"\0" * 32)
+        return self.attributes
+
+    def get_full_property(self, atom: int, prop_type: int) -> SimpleNamespace | None:
+        assert atom == TYPE
+        return SimpleNamespace(value=self.types) if self.types else None
+
+
+@pytest.mark.parametrize(
+    ("windows", "expected"),
+    [
+        ([], False),
+        ([PopupWindow(1)], True),
+        ([PopupWindow(1, types=())], True),  # untyped: GTK4 popovers of some versions
+        ([PopupWindow(1), PopupWindow(2, gone=True)], True),
+        ([PopupWindow(1, types=(TOOLTIP,))], False),
+        ([PopupWindow(1, override_redirect=False)], False),
+        ([PopupWindow(1, map_state=X.IsUnmapped)], False),
+        ([PopupWindow(1, win_class=X.InputOnly)], False),
+        ([PopupWindow(9)], False),  # another process
+    ],
+)
+def test_menu_open(
+    monkeypatch: pytest.MonkeyPatch, windows: list[PopupWindow], expected: bool
+) -> None:
+    monkeypatch.setattr(
+        xerror.BadWindow, "__init__", lambda self, *_args: None
+    )  # its real constructor parses a wire reply
+    atoms = {"_NET_WM_WINDOW_TYPE": TYPE, "_NET_WM_WINDOW_TYPE_TOOLTIP": TOOLTIP}
+    fake: Any = FakeDisplay()
+    fake._root = SimpleNamespace(query_tree=lambda: SimpleNamespace(children=windows))
+    fake.get_atom = atoms.__getitem__
+    conn, _ = make(fake)
+    monkeypatch.setattr(conn, "_xres_pid", lambda xid: 77 if xid < 9 else 78)
+    assert conn.menu_open(77) is expected

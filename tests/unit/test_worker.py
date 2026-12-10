@@ -11,9 +11,10 @@ import os
 import signal
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
@@ -177,6 +178,25 @@ def test_xdesktop_orders_windows_by_stacking() -> None:
     desktop.activate("w3")
     assert tracker.activated == ["w3"]
     assert watcher.polls == 3
+
+
+@pytest.mark.parametrize(
+    ("grabbed", "pid", "menu_of", "taken"),
+    [
+        (False, 7, None, False),
+        (True, 7, None, True),  # the shell is modal
+        (True, 7, 7, False),  # a menu of the window's own application
+        (True, 7, 8, True),  # a menu of another one
+        (True, None, None, True),
+    ],
+)
+def test_xdesktop_input_taken(
+    grabbed: bool, pid: int | None, menu_of: int | None, taken: bool
+) -> None:
+    conn = SimpleNamespace(input_grabbed=lambda: grabbed, menu_open=lambda p: p == menu_of)
+    desktop = XDesktop(conn, FakeWatcher(), FakeTracker())  # type: ignore[arg-type]
+    window = replace(snap("w1", 10), info=WindowInfo("a", "A", "/usr/bin/a", pid, pid))
+    assert desktop.input_taken(window) is taken
 
 
 def png(width: int, height: int) -> bytes:

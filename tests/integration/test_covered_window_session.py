@@ -1,8 +1,9 @@
 """Keys are refused while a full-screen window of the shell covers the focused one (P4-01).
 
-gnome-shell's modal dialogs (polkit and keyring prompts, the run dialog, the overview) leave the
-application below as the active window, while a full-screen input window of the shell takes
-every event. An override-redirect InputOnly window over the whole screen looks the same to X.
+gnome-shell's modal dialogs (polkit and keyring prompts, the run dialog, the overview) may leave
+the application below as the active window, while the shell grabs the keyboard and the pointer.
+A second client that grabs them looks the same to X. So does, for a locker that does not grab, an
+override-redirect InputOnly window over the whole screen. The real shell: ``tests/gnome``.
 Runs only in the integration CI job.
 """
 
@@ -27,7 +28,9 @@ def keys_of(app: GtkApp) -> list[str]:
     return [e["text"] for e in read_events(app.out) if e["event"] == "press"]
 
 
+@pytest.mark.parametrize("modal", ["keyboard", "pointer", "cover"])
 def test_no_key_is_sent_while_the_shell_is_modal(
+    modal: str,
     gtk_app_factory: Callable[..., GtkApp],
     conn: XConnection,  # noqa: F811 - the imported fixture
     x_display: str,
@@ -43,6 +46,23 @@ def test_no_key_is_sent_while_the_shell_is_modal(
             0, 0, size.width, size.height, 0, 0, X.InputOnly, override_redirect=True
         )
 
+        def enter() -> None:
+            how = X.GrabModeAsync
+            if modal == "keyboard":
+                assert root.grab_keyboard(True, how, how, X.CurrentTime) == X.GrabSuccess
+            elif modal == "pointer":
+                grabbed = root.grab_pointer(True, 0, how, how, X.NONE, X.NONE, X.CurrentTime)
+                assert grabbed == X.GrabSuccess
+            else:
+                shell.map()
+            display.sync()
+
+        def leave() -> None:
+            display.ungrab_keyboard(X.CurrentTime)
+            display.ungrab_pointer(X.CurrentTime)
+            shell.unmap()
+            display.sync()
+
         async def scenario() -> None:
             await bridge.bus.connect()
             try:
@@ -51,14 +71,14 @@ def test_no_key_is_sent_while_the_shell_is_modal(
                 key = {"steps": [{"key": "Return"}], "return": "none"}
                 assert (await bridge.tool("act", typed)).startswith("ok 1/1")
                 assert keys_of(app) == ["a"]
-                shell.map()
-                display.sync()
+                enter()
                 for args in (typed, key):
                     refused = await bridge.tool("act", args)
-                    assert "APP_NOT_ALLOWED: something covers" in refused, refused
+                    assert "APP_NOT_ALLOWED" in refused and "would not get the keys" in refused, (
+                        refused
+                    )
                 assert keys_of(app) == ["a"]
-                shell.unmap()
-                display.sync()
+                leave()
                 assert (await bridge.tool("act", typed)).startswith("ok 1/1")
                 assert keys_of(app) == ["a", "a"]
             finally:

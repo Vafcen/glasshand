@@ -22,10 +22,11 @@ Version 0.1.0. Phases 1 to 3 are done: guardian and worker, emergency stop, the 
 
 ## Quick start
 
-1. From a clone, install it. This puts a `glasshand` command on your `PATH`:
+1. From a clone, install it with the tested dependency versions, and put the `glasshand` command on your `PATH`:
 
    ```
-   uv tool install /path/to/clone
+   uv sync --locked --no-dev --no-editable
+   ln -s "$PWD/.venv/bin/glasshand" ~/.local/bin/glasshand
    glasshand --version
    ```
 
@@ -33,7 +34,7 @@ Version 0.1.0. Phases 1 to 3 are done: guardian and worker, emergency stop, the 
 
    ```toml
    [apps.text-editor]
-   wm_class = "org.gnome.TextEditor"
+   wm_class = "gnome-text-editor"
    exe = "/usr/bin/gnome-text-editor"
    launch = ["/usr/bin/gnome-text-editor"]
    ```

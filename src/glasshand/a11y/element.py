@@ -7,6 +7,8 @@ those) relative to its window. Two read-only calls, each bounded by the per-call
 pointer-target checks of ``act`` run afterwards, unchanged, on the point this yields.
 """
 
+from collections.abc import Iterable
+
 from glasshand.a11y.ids import ObjectRef
 from glasshand.a11y.tree import _ACCESSIBLE, _COMPONENT, _SCREEN_COORDS, TreeBus, _decode_states
 from glasshand.errors import ErrorCode, GlasshandError
@@ -26,8 +28,8 @@ def _close(a: int, b: int) -> bool:
     return abs(a - b) <= _TOLERANCE_PX
 
 
-def on_screen(frame: Extents | None, window: Geometry, outer: Geometry) -> bool:
-    """Whether the toolkit reports real screen extents: ``frame`` sits where X has the window.
+def on_screen(frame: Extents | None, rects: Iterable[Geometry]) -> bool:
+    """Whether the toolkit reports real screen extents: ``frame`` is one of the window's ``rects``.
 
     GTK4 answers every screen-extents call with ``(0, 0, width, height)``, so a frame at the
     origin is never taken as proof, even for a window that really is there.
@@ -36,7 +38,7 @@ def on_screen(frame: Extents | None, window: Geometry, outer: Geometry) -> bool:
         return False
     return any(
         all(_close(a, b) for a, b in zip(frame, (r.x, r.y, r.width, r.height), strict=True))
-        for r in (window, outer)
+        for r in rects
     )
 
 

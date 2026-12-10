@@ -278,6 +278,7 @@ class XConnection:
         self._randr_first_event: int | None = None
         self._xres_ok: bool | None = None
         self._xi_major: int | None = None
+        self._never_mapped: Any = None
 
     @classmethod
     def open(cls, display: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> Self:
@@ -641,6 +642,54 @@ class XConnection:
             reply = self._root.translate_coords(self._root, x, y)
             child = int(getattr(reply.child, "id", reply.child))
         return child or None
+
+    # -- who gets the input ------------------------------------------------------------
+
+    def input_grabbed(self) -> bool:
+        """Whether another client holds the keyboard or the pointer (an active grab).
+
+        gnome-shell grabs both while it is modal: a polkit or keyring prompt, the run dialog,
+        the overview, a panel menu. An open menu of an application does the same.
+
+        It asks for both grabs on a window that is never mapped. The server first looks for a
+        grab of another client (``AlreadyGrabbed``) and then at the window (``GrabNotViewable``),
+        so the question has no side effect: no grab, no focus event.
+        """
+        with self._budget():
+            if self._never_mapped is None:
+                self._never_mapped = self._root.create_window(
+                    -1, -1, 1, 1, 0, 0, X.InputOnly, override_redirect=True
+                )
+            win = self._never_mapped
+            answers = (
+                win.grab_keyboard(True, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime),
+                win.grab_pointer(
+                    True, 0, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime
+                ),
+            )
+        return any(int(answer) != X.GrabNotViewable for answer in answers)
+
+    def menu_open(self, pid: int) -> bool:
+        """Whether a menu, popover or similar pop-up window of process ``pid`` is on screen."""
+        with self._budget():
+            for win in reversed(self._root.query_tree().children):
+                try:
+                    attributes = win.get_attributes()
+                    if (
+                        attributes.override_redirect
+                        and attributes.map_state == X.IsViewable
+                        and attributes.win_class == X.InputOutput
+                        and not self._is_tooltip(win)
+                        and self._xres_pid(int(win.id)) == pid
+                    ):
+                        return True
+                except xerror.BadWindow:  # it vanished meanwhile
+                    continue
+        return False
+
+    def _is_tooltip(self, win: Any) -> bool:
+        types = self._cardinals(win, "_NET_WM_WINDOW_TYPE", Xatom.ATOM)
+        return self._display.get_atom("_NET_WM_WINDOW_TYPE_TOOLTIP") in types
 
     def window_title(self, xid: int) -> str | None:
         """``_NET_WM_NAME``, else ``WM_NAME``; ``None`` if the window has none or is gone.

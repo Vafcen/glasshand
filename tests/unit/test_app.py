@@ -122,6 +122,7 @@ class FakeDesktop:
     activated: list[str] = field(default_factory=list)
     xid_override: int | None = None
     on_windows: Callable[[], None] | None = None
+    taken: bool = False  # gnome-shell is modal and grabs all input
     cover: int | None = None  # an override-redirect window on top of everything
 
     def layout(self) -> MonitorLayout:
@@ -156,6 +157,9 @@ class FakeDesktop:
 
     def top_level_of(self, window: WindowSnapshot) -> int | None:
         return window.xid
+
+    def input_taken(self, window: WindowSnapshot) -> bool:
+        return self.taken
 
 
 @dataclass
@@ -2477,27 +2481,59 @@ def test_wait_until_bounds_a_hanging_read(world: World, trees: FakeTrees) -> Non
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("step", [{"type": "x"}, {"key": "ctrl+s"}, {"key": "Return"}])
-def test_keys_are_refused_while_the_shell_covers_the_focused_window(
-    world: World, step: dict[str, Any]
-) -> None:
-    # gnome-shell is modal (polkit prompt, run dialog, overview): the editor is still the active
-    # window, but keys would go to the shell.
+def shell_takes_input(world: World) -> None:
+    world.desktop.taken = True
+
+
+def shell_covers_everything(world: World) -> None:
     world.desktop.cover = 999
+
+
+MODAL = pytest.mark.parametrize("modal", [shell_takes_input, shell_covers_everything])
+
+
+@MODAL
+@pytest.mark.parametrize("step", [{"type": "x"}, {"key": "ctrl+s"}, {"key": "Return"}])
+def test_keys_are_refused_while_the_shell_is_modal(
+    world: World, step: dict[str, Any], modal: Callable[[World], None]
+) -> None:
+    # A polkit prompt, the run dialog, the overview: the editor is still the active window, but
+    # keys would go to the shell.
+    modal(world)
     out = text_of(act(world, [step]))
-    assert out.startswith("error STEP 1/1 APP_NOT_ALLOWED: something covers w1")
+    assert out.startswith("error STEP 1/1 APP_NOT_ALLOWED: w1 would not get the keys")
     assert world.keys.typed == [] and world.keys.chords == []
 
 
-def test_typing_stops_when_the_shell_covers_the_window_midway(world: World) -> None:
+@MODAL
+def test_typing_stops_when_the_shell_becomes_modal(
+    world: World, modal: Callable[[World], None]
+) -> None:
     def prompt(index: int) -> None:
         if index == 2:
-            world.desktop.cover = 999
+            modal(world)
 
     world.keys.on_char = prompt
     out = text_of(act(world, [{"type": "hello"}]))
     assert out.startswith("error STEP 1/1 FOCUS_CHANGED")
     assert "".join(world.keys.typed) == "he"
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"click": [400, 300]},
+        {"scroll": "down", "at": [400, 300]},
+        {"drag": [[400, 300], [410, 310]]},
+    ],
+)
+def test_the_pointer_is_refused_while_the_shell_is_modal(
+    world: World, step: dict[str, Any]
+) -> None:
+    world.desktop.taken = True
+    out = text_of(act(world, [step]))
+    assert out.startswith("error STEP 1/1 APP_NOT_ALLOWED: w1 would not get the click")
+    assert world.mouse.calls == []
 
 
 def test_a_partly_covered_window_can_be_typed_into(world: World) -> None:
@@ -2509,7 +2545,7 @@ def test_a_partly_covered_window_can_be_typed_into(world: World) -> None:
 def test_a_window_outside_every_monitor_gets_no_keys(world: World) -> None:
     world.desktop.stacked[0] = replace(EDITOR, geometry=Geometry(-5000, -5000, 800, 600))
     out = text_of(act(world, [{"type": "x"}]))
-    assert "APP_NOT_ALLOWED: something covers w1" in out
+    assert "APP_NOT_ALLOWED: w1 would not get the keys" in out
     assert world.keys.typed == []
 
 

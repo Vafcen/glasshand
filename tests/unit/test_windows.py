@@ -356,6 +356,19 @@ def test_snapshot_carries_the_frame_and_outer_falls_back_to_the_client() -> None
     assert WindowSnapshot("w9", 9, framed.info, client, "m1", False).outer == client
 
 
+def test_rects_include_the_decorated_client_without_the_shadow() -> None:
+    # mutter's frame window (X's top level) has an invisible shadow around the title bar.
+    track, fake = tracker()
+    client = Geometry(17, 260, 420, 600)
+    fake.raw = {10: raw(10, client)}
+    fake.frames = {10: RawFrame(Geometry(3, 211, 448, 666), (0, 0, 37, 0))}
+    fake.xids = (10,)
+    (window,) = track.list_windows(LAYOUT)
+    decorated = Geometry(17, 223, 420, 637)
+    assert window.rects == (client, Geometry(3, 211, 448, 666), decorated)
+    assert WindowSnapshot("w9", 9, window.info, client, "m1", False).rects == (client, client)
+
+
 def test_ids_are_stable_and_never_reused() -> None:
     track, fake = tracker()
     inside = Geometry(100, 100, 200, 200)

@@ -1,0 +1,34 @@
+name: GNOME
+
+# The bridge on a real gnome-shell with real GNOME apps, in an isolated session. Started by hand
+# (before a release, or after a change to what decides where input goes): it installs a desktop.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gnome:
+    name: gnome
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Install gnome-shell and the X11, D-Bus and AT-SPI stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnome-shell gnome-text-editor gnome-calculator \
+            xvfb dbus dbus-bin dbus-daemon at-spi2-core \
+            gsettings-desktop-schemas libglib2.0-bin dconf-gsettings-backend dconf-service x11-utils x11-xserver-utils x11-xkb-utils \
+            python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0
+      - run: scripts/ci-integration.sh start --gnome
+      - if: failure()
+        run: cat gnome-shell.log

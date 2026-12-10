@@ -42,14 +42,16 @@ There is nothing else to install. The X client is pure Python.
 Get the source with `git clone`, then, from the clone:
 
 ```
-uv sync
+uv sync --locked --no-dev --no-editable
 ```
 
-This creates a virtual environment in `.venv` of the clone. The `glasshand` command is then `.venv/bin/glasshand` in the clone. You can also install it for your user so that `glasshand` is on your `PATH`:
+This installs Glasshand and exactly the dependency versions that were tested (each file is checked against its hash) into `.venv` of the clone. To have the `glasshand` command on your `PATH`, link it (`~/.local/bin` must be on your `PATH`):
 
 ```
-uv tool install /path/to/clone
+ln -s "$PWD/.venv/bin/glasshand" ~/.local/bin/glasshand
 ```
+
+Do not use `uv tool install` or `pip install` on the clone: they ignore the tested versions. Do not run it as `python -m glasshand` either: that would let files of the directory you are in stand in for its modules.
 
 Check the install:
 
@@ -118,7 +120,7 @@ ok   XDG_RUNTIME_DIR is set
 ok   DBUS_SESSION_BUS_ADDRESS is set
 ok   display :0: m1 2560x1440+0+0
 windows:
-     wm_class = "org.gnome.TextEditor"  exe = "/usr/bin/gnome-text-editor"  not allowed (class_not_allowed)
+     wm_class = "gnome-text-editor"  exe = "/usr/bin/gnome-text-editor"  not allowed (class_not_allowed)
 ```
 
 Copy `wm_class` and `exe` as they are, quotes included. Run `glasshand doctor` again afterwards: the window must now say `allowed`.
@@ -134,7 +136,7 @@ Typical values for Ubuntu 24.04 and Zorin OS 18. **Check each one with `glasshan
 stop = ["ctrl+alt+shift+Pause", "ctrl+alt+shift+End"]
 
 [apps.text-editor]
-wm_class = "org.gnome.TextEditor"
+wm_class = "gnome-text-editor"
 exe = "/usr/bin/gnome-text-editor"
 launch = ["/usr/bin/gnome-text-editor", "--new-window"]
 
@@ -270,7 +272,7 @@ Do these in order. Do not skip step 3.
 2. **Connect the client** ([section 4](#4-connect-an-mcp-client)) and ask the agent to call `status`. A healthy answer looks like this:
 
    ```
-   glasshand 0.1.0 · m1* 2560x1440+0+0 · focus w2 "org.gnome.TextEditor" on m1 (allowed) · stopped: no · user active: no · a11y: on
+   glasshand 0.1.0 · m1* 2560x1440+0+0 · focus w2 "gnome-text-editor" on m1 (allowed) · stopped: no · user active: no · a11y: on
    ```
 
    The monitors, focus and a11y part depend on your desktop. If the server did not start, the client shows why. See [section 10](#10-troubleshooting). Any extra `warning:` at the end of the line must be understood before you continue. A line such as `warning: stop hotkey 'ctrl+alt+shift+End' not grabbed: ...` means that one chord does not work.
@@ -342,7 +344,7 @@ Every tool call and every `act` step is one line. Typed text is recorded only as
 A line looks like this:
 
 ```
-{"ts":"2026-12-09T10:15:02.114Z","level":"info","tool":"act","step":"type","typed":{"len":11,"classes":"lower,space"},"target":{"w":"w2","class":"org.gnome.TextEditor"},"result":"OK","ms":412}
+{"ts":"2026-12-09T10:15:02.114Z","level":"info","tool":"act","step":"type","typed":{"len":11,"classes":"lower,space"},"target":{"w":"w2","class":"gnome-text-editor"},"result":"OK","ms":412}
 ```
 
 `result` is `OK` or an error code.
@@ -408,6 +410,7 @@ While accessibility is off, `view` gives only the window list, element ids, `typ
 - **What is on screen reaches the agent and its provider.** Text views, window titles of allowed windows and screenshots of allowed windows are sent to your MCP client. Windows that are not allowed are masked in full-screen screenshots, and `windows` hides their titles. **What the desktop itself draws is not masked**: the top bar, notifications, and other apps' menus and tooltips. Turn on Do Not Disturb while the agent works, so that a message or a one-time code does not end up in a screenshot.
 - **X11 does not isolate programs of one user from each other.** Glasshand opens no network access and keeps no secrets, but it cannot be safer than X11. Another program of yours can already read your keystrokes.
 - **A click needs the allowed window on top.** A click, scroll or drag is refused unless the window on top at that point is the allowed one. A menu, tooltip or notification that covers the point makes the step fail with `APP_NOT_ALLOWED`.
+- **Open context menus.** While an app's menu is open, keys other than Tab and Escape are usually refused (`PASSWORD_FIELD`, reason `unknown`): the app does not say what has the focus. The agent clicks the menu item instead.
 - **No Super key.** Every chord with the Super key is refused, so the agent cannot use desktop shortcuts.
 - **Layouts with another alphabet** (for example Cyrillic): use a Latin layout while the agent works. Ctrl and Alt shortcuts with non-Latin letters are refused.
 - **Two processes killed at once** (for example by the out-of-memory killer) can leave a key down until the next start or until you run `glasshand release`.
@@ -541,7 +544,7 @@ Do this only after the nested-session checklist ([section 12](#12-nested-session
 
 ## 12. Nested-session (Xephyr) checklist
 
-This runs Glasshand in a second, fully isolated X session inside a window, so a mistake cannot reach your real desktop. It needs the `xserver-xephyr` package, which you install.
+This runs Glasshand in a second, fully isolated X session inside a window, so a mistake cannot reach your real desktop. Items 1, 2, 8, 9 (without the browser) and 10 are also tested automatically on a real gnome-shell by the "GNOME" workflow of the repository; run it, or do them by hand here. It needs the `xserver-xephyr` package, which you install.
 
 **The nested session must have its own D-Bus session bus and its own settings database.** Never start a second gnome-shell on your real session bus. It could take over the names of your real shell and break your session. The commands below take care of this. Do not shorten them.
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Run the integration and regression tests in an isolated environment (QUALITY.md section 2).
 #
-# Usage: scripts/ci-integration.sh [extra pytest args]
+# Usage: scripts/ci-integration.sh [start [--gnome] [extra pytest args]]
+#   --gnome: under a real gnome-shell instead of openbox, only tests/integration/test_gnome_session.py
+#            (needs also: gnome-shell, gnome-text-editor, gnome-calculator)
 # Needs: sudo, xvfb, openbox, dbus, dbus-bin, at-spi2-core, gsettings-desktop-schemas, libglib2.0-bin,
 # dconf-gsettings-backend, coreutils (stdbuf), x11-utils, x11-xserver-utils, x11-xkb-utils,
 # python3-gi, gir1.2-gtk-3.0, gir1.2-gtk-4.0 (GTK test apps, system Python), uv, and an
@@ -37,6 +39,7 @@ case "$stage" in
 start)
     # Never run the environment under a real session's bus or display.
     cd "$REPO"
+    shift || true
     exec sudo env "PATH=$PATH" "HOME=$HOME" \
         unshare --net -- "$SELF" netns "$(id -u)" "$(id -g)" "$@"
     ;;
@@ -73,6 +76,12 @@ inner)
     trap cleanup EXIT
 
     export DISPLAY="$TEST_DISPLAY"
+    gnome=""
+    if [[ "${1:-}" == "--gnome" ]]; then
+        gnome=1
+        shift
+        set -- tests/integration/test_gnome_session.py "$@"
+    fi
 
     # -noreset: without it Xvfb resets whenever its last client disconnects, which wipes the
     # RandR monitors set below (each xrandr call is a short-lived client).
@@ -87,12 +96,18 @@ inner)
     xrandr --setmonitor DP-3 1920/444x1080/249+315+1440 none
     xrandr --listmonitors
 
-    openbox &
+    if [[ -n "$gnome" ]]; then
+        gnome-shell --x11 >"$REPO/gnome-shell.log" 2>&1 &
+    else
+        openbox &
+    fi
     pids+=("$!")
     wait_for "the window manager" xprop -root _NET_SUPPORTING_WM_CHECK
 
-    /usr/libexec/at-spi-bus-launcher --launch-immediately &
-    pids+=("$!")
+    if [[ -z "$gnome" ]]; then # gnome-shell starts it
+        /usr/libexec/at-spi-bus-launcher --launch-immediately &
+        pids+=("$!")
+    fi
     wait_for "the AT-SPI bus" dbus-send --session --print-reply \
         --dest=org.freedesktop.DBus /org/freedesktop/DBus \
         org.freedesktop.DBus.GetNameOwner string:org.a11y.Bus
@@ -101,7 +116,7 @@ inner)
     # --no-sync: the namespace has no network, the environment was synced beforehand.
     cd "$REPO"
     status=0
-    env -u DISPLAY "GLASSHAND_TEST_DISPLAY=$TEST_DISPLAY" \
+    env -u DISPLAY "GLASSHAND_TEST_DISPLAY=$TEST_DISPLAY" "GLASSHAND_GNOME=$gnome" \
         uv run --no-sync pytest -m "integration or regression" --no-cov "$@" || status=$?
     exit "$status"
     ;;

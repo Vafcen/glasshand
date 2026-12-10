@@ -153,6 +153,9 @@ class Desktop(Protocol):
     def top_level_of(self, window: WindowSnapshot) -> int | None:
         """The top-level window (WM frame, or the client itself) holding ``window``."""
 
+    def input_taken(self, window: WindowSnapshot) -> bool:
+        """Whether something other than ``window`` or its menus takes every key and click."""
+
 
 class Keys(Protocol):
     """``input.keyboard.Keyboard``."""
@@ -983,17 +986,19 @@ class App:
         """Per-character check while typing: gates 1-2, then the focused window, uncovered."""
         if self._guardian_state().user_active:
             raise GlasshandError(ErrorCode.USER_ACTIVE, USER_ACTIVE_MESSAGE)
-        return self._s.desktop.active_xid() == window.xid and self._uncovered(window)
+        return self._s.desktop.active_xid() == window.xid and self._gets_keys(window)
 
-    def _uncovered(self, window: WindowSnapshot) -> bool:
-        """Whether some part of ``window`` is on top of the screen, so it can get the keys.
+    def _gets_keys(self, window: WindowSnapshot) -> bool:
+        """Whether keys sent now reach ``window``, the active one, rather than something else.
 
-        While gnome-shell is modal (polkit and keyring prompts, the run dialog, the overview)
-        ``_NET_ACTIVE_WINDOW`` still names the application below, but every key goes to the
-        shell, whose input window then covers the whole screen. That is what X has on top at
-        every point of the application's window. Pointer targets are checked the same way.
+        While gnome-shell is modal (polkit and keyring prompts, the run dialog, the overview,
+        panel menus) it grabs the keyboard and the pointer; ``_NET_ACTIVE_WINDOW`` may still
+        name the application below. Independently of that, some part of the window must be on
+        top of the screen: a full-screen locker or prompt that does not grab covers it all.
         """
         desktop = self._s.desktop
+        if desktop.input_taken(window):
+            return False
         own, g = desktop.top_level_of(window), window.geometry
         layout = desktop.layout()
         for fx, fy in _PROBES:
@@ -1300,7 +1305,7 @@ class _Batch:
         Screen extents are used only when the window's frame is where X has the window;
         otherwise (GTK4) window-relative ones plus the window's own origin.
         """
-        if on_screen(await self._frame(window, read, False), window.geometry, window.outer):
+        if on_screen(await self._frame(window, read, False), window.rects):
             return False, (0, 0)
         frame = await self._frame(window, read, True)
         return True, window_offset(frame, window.geometry, window.gtk_extents)
@@ -1373,6 +1378,11 @@ class _Batch:
                 raise GlasshandError(
                     ErrorCode.APP_NOT_ALLOWED, f"another window covers {window.id} at {x},{y}"
                 )
+            if desktop.input_taken(window):
+                raise GlasshandError(
+                    ErrorCode.APP_NOT_ALLOWED,
+                    f"{window.id} would not get the click: a system dialog or menu is open",
+                )
 
     async def _keyboard_target(self, gate: _Gate, *, navigation: bool) -> None:
         """Keys go to the focused window: allowed, and the focused element not sensitive.
@@ -1412,10 +1422,10 @@ class _Batch:
                 f"cannot classify the focused field of {app.name} without AT-SPI; "
                 "typing needs type_without_a11y in the config",
             )
-        if not self._app._uncovered(window):
+        if not self._app._gets_keys(window):
             raise GlasshandError(
                 ErrorCode.APP_NOT_ALLOWED,
-                f"something covers {window.id}, perhaps a system dialog; keys would go there",
+                f"{window.id} would not get the keys: a system dialog or menu is open",
             )
 
     def _require_allowed(self, window: WindowSnapshot) -> AppConfig:

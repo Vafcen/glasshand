@@ -49,7 +49,9 @@ class WindowSnapshot:
     rectangle (title bar, borders), never smaller than ``geometry``; ``None`` means unknown and
     ``outer`` then falls back to the client rectangle. ``gtk_extents`` is ``_GTK_FRAME_EXTENTS``
     (left, right, top, bottom), the invisible shadow margins of a client-side-decorated GTK
-    window, which the X window includes but its accessible frame does not.
+    window, which the X window includes but its accessible frame does not. ``decorated`` is the
+    client grown by ``_NET_FRAME_EXTENTS``: unlike ``frame``, without the invisible shadow that
+    mutter's frame windows have around the title bar.
     """
 
     id: str
@@ -60,11 +62,18 @@ class WindowSnapshot:
     active: bool
     frame: Geometry | None = None
     gtk_extents: tuple[int, int, int, int] | None = None
+    decorated: Geometry | None = None
 
     @property
     def outer(self) -> Geometry:
         """The rectangle to hide when masking: the frame, else the client rectangle."""
         return self.frame if self.frame is not None else self.geometry
+
+    @property
+    def rects(self) -> tuple[Geometry, ...]:
+        """The rectangles a toolkit may report as this window's: client, frame, decorated."""
+        both = (self.geometry, self.outer)
+        return both if self.decorated is None else (*both, self.decorated)
 
 
 def frame_rect(client: Geometry, frame: RawFrame) -> Geometry:
@@ -160,6 +169,7 @@ class WindowTracker:
             active=raw.xid == active,
             frame=frame_rect(raw.geometry, facts),
             gtk_extents=facts.gtk_extents,
+            decorated=frame_rect(raw.geometry, RawFrame(None, facts.extents)),
         )
 
 

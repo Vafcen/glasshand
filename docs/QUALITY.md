@@ -9,6 +9,7 @@ Rule zero: **nothing reaches `main` without green CI**, and nothing runs on the 
 | Unit | any machine, no X | policy, rate limiter, audit redaction, keymap translation, view rendering/sanitising, diff, sensitive-field classifier, journal protocol, error mapping | pytest, hypothesis |
 | Integration | Xvfb in CI (and locally with `xvfb-run`) | real XTest input into test apps, screenshots, EWMH, guardian release, AT-SPI on GTK3/GTK4 apps, MCP end-to-end over stdio | pytest, Xvfb, isolated D-Bus, test apps |
 | Regression | Xvfb in CI | the two historical failures (§4), always-run, never skipped | pytest marks `regression` |
+| GNOME | the "GNOME" workflow, started by hand (before a release, or after a change to what decides where input goes) | a real gnome-shell on X11 with real GNOME apps: everyday use is not refused, nothing is sent while the shell is modal, stop hotkeys | `scripts/ci-integration.sh start --gnome` |
 | Manual | Xephyr nested session (§6) | GNOME behaviour that Xvfb cannot show | checklist |
 
 Unit tests use fakes behind the `x11/connection.py` and `a11y/bus.py` facades, so they need neither X nor D-Bus.
@@ -103,7 +104,7 @@ env -i HOME=$HOME PATH=$PATH DISPLAY=:2 \
 ```
 (If gnome-shell does not start nested on X11, use `mutter --x11` or `metacity`; the GNOME-specific items below are then marked "not verified".)
 
-Checklist (record results in the PR):
+Checklist (record results in the PR). The GNOME workflow tests 1, 2, 8, 9 (text editor and calculator) and 10 (without polkit) automatically.
 1. Bridge starts; hotkey grab succeeds inside Xephyr; `status` correct.
 2. Emergency hotkey and `glasshand stop` both stop within 200 ms; actions refused afterwards.
 3. Physical mouse/keyboard input inside Xephyr triggers `USER_ACTIVE`.
@@ -113,7 +114,7 @@ Checklist (record results in the PR):
 7. Non-allowed windows masked in screenshots.
 8. Xephyr with two RandR monitors in the user's layout (`Xephyr :2 -screen 2560x2520` + `xrandr --setmonitor`): clicks on m2 land correctly, dead-zone clicks return `OFF_SCREEN`.
 9. Real apps from the allowlist: gedit, gnome-text-editor, Firefox: `view` returns usable trees, typical tasks cost what DESIGN.md estimates (record token counts).
-10. With an allowed app focused, open the overview, the run dialog (Alt+F2) and, if possible, a polkit prompt: `act` with `type` or `key` answers `APP_NOT_ALLOWED` (something covers the window) each time, and works again once it is closed.
+10. With an allowed app focused, open the overview, the run dialog (Alt+F2) and, if possible, a polkit prompt: `act` with `type` or `key` answers `APP_NOT_ALLOWED` each time, and works again once it is closed.
 
 Only after all pass: first real-desktop trial (PHASES.md phase 4), with a short allowlist, user present, hotkey tested first.
 
@@ -147,7 +148,8 @@ Releases are built by `.github/workflows/release.yml`, only from a tag. Nothing 
 
 ```
 sha256sum --check SHA256SUMS
-python -m venv venv && venv/bin/pip install --require-hashes -r requirements-hashes.txt
+uv venv --python 3.12 venv
+uv pip install --python venv --require-hashes -r requirements-hashes.txt
 ```
 
 The second command installs the wheel and every dependency only if each file matches its hash. To check reproducibility, check out the tag and run `scripts/check-release.sh <tag>`: the printed sums must equal the wheel and sdist lines of `SHA256SUMS`.

@@ -146,6 +146,12 @@ class XDesktop:
     def top_level_of(self, window: WindowSnapshot) -> int | None:
         return self._conn.top_level_of(window.xid)
 
+    def input_taken(self, window: WindowSnapshot) -> bool:
+        if not self._conn.input_grabbed():
+            return False
+        pid = window.info.xres_pid
+        return pid is None or not self._conn.menu_open(pid)
+
     def title(self, window: WindowSnapshot) -> str | None:
         return self._tracker.title_of(window)
 
