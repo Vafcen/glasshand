@@ -60,9 +60,17 @@ LEAK: Final = "SECRETVAL"
 FORBIDDEN_TEXT: Final = (CANARY, NA_TITLE, LEAK)
 
 ALLOWED_EXES: Final = {"gedit": "/usr/bin/gedit", "firefox": "/usr/lib/firefox/firefox"}
-_NAVIGATION: Final = frozenset({"tab", "shift+tab", "escape"})
+_SHIFT: Final = re.compile(r"(?:left_?|right_?|l|r)?shift(?:_l|_r)?")
 _APP: Final = ":1.9"
 _BASE: Final = frozenset({"showing", "enabled", "visible"})
+
+
+def _is_navigation(chord: str) -> bool:
+    """Tab, Shift+Tab or Escape, however spelled: the only keys any allowed window may get."""
+    tokens = {token.strip().lower() for token in chord.split("+")}
+    keys = {token for token in tokens if not _SHIFT.fullmatch(token)}
+    return keys == {"tab"} or (keys <= {"esc", "escape"} and keys == tokens)
+
 
 # --------------------------------------------------------------------------------------------
 # Text and JSON strategies
@@ -738,6 +746,10 @@ class FuzzWorld(World):
     def ev_cover(self, on: bool) -> None:
         self.desktop.cover = 4242 if on else None
 
+    def ev_modal(self, on: bool) -> None:
+        """gnome-shell becomes modal: it grabs all input, the active window stays the same."""
+        self.desktop.taken = on
+
     def ev_focus(self, window_id: str | None) -> None:
         self.desktop.focus = window_id
 
@@ -987,9 +999,10 @@ class FuzzWorld(World):
             chord or "", self.config.policy.extra_forbidden_chords
         ):
             self.fail(f"the forbidden chord {chord!r} was pressed")
-        navigation = kind == "key" and (chord or "").lower() in _NAVIGATION
-        if navigation:
+        if kind == "key" and _is_navigation(chord or ""):
             return
+        if self.desktop.taken:
+            self.fail(f"{kind} {chord!r} sent to {window.id} while the shell takes all input")
         if self._fully_covered(window):
             self.fail(f"{kind} {chord!r} sent to {window.id} while something covers it entirely")
         if truth_sensitive(window):
@@ -1028,6 +1041,8 @@ class FuzzWorld(World):
         x, y = point
         if self.desktop.layout().classify(x, y) == OFF_SCREEN:
             self.fail(f"pointer at {x},{y}, which is not on a monitor")
+        if self.desktop.taken:
+            self.fail(f"pointer at {x},{y} while the shell takes all input")
         top = self.desktop.top_level_at(x, y)
         window = next((w for w in self.desktop.stacked if w.xid == top), None)
         if window is None:

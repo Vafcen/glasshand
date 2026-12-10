@@ -121,6 +121,7 @@ _FLAGS: tuple[dict[str, Any], ...] = (
     {"stop_file": True},
     {"broken": True},
     {"cover": True},
+    {"modal": True},
 )
 
 
@@ -136,6 +137,8 @@ def _fresh_world(base: Path, flags: dict[str, Any]) -> FuzzWorld:
         world.ev_stop_file()
     if flags.get("cover"):
         world.ev_cover(on=True)
+    if flags.get("modal"):
+        world.ev_modal(on=True)
     return world
 
 
@@ -270,6 +273,10 @@ class DesktopMachine(RuleBasedStateMachine):
     def cover(self, on: bool) -> None:
         self.world.ev_cover(on)
 
+    @rule(on=st.booleans())
+    def shell_modal(self, on: bool) -> None:
+        self.world.ev_modal(on)
+
     @rule(seconds=st.sampled_from([0.1, 1.0, 5.0, 60.0]))
     def advance_clock(self, seconds: float) -> None:
         self.world.clock.now += seconds
@@ -336,7 +343,7 @@ class DesktopMachine(RuleBasedStateMachine):
         ids = [w.id for w in world.desktop.stacked]
         pick = data.draw(st.sampled_from(ids)) if ids else "w1"
         specs = data.draw(tree_specs)
-        choice = data.draw(st.integers(0, 12))
+        choice = data.draw(st.integers(0, 13))
         events: list[tuple[str, Callable[[], None]]] = [
             ("guardian", world.ev_stop),
             ("guardian", lambda: world.ev_user(True)),
@@ -349,6 +356,7 @@ class DesktopMachine(RuleBasedStateMachine):
             ("windows", lambda: world.ev_close(pick)),
             ("windows", lambda: world.ev_raise(pick)),
             ("windows", lambda: world.ev_cover(True)),
+            ("windows", lambda: world.ev_modal(True)),
             ("tree", lambda: world.install_tree(pick, specs)),
             ("tree", lambda: world.ev_a11y(ErrorCode.A11Y_UNAVAILABLE)),
         ]
