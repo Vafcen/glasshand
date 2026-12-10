@@ -140,6 +140,8 @@ def main() -> int:
     def open_dialog(_button: Any) -> None:
         dialog = Gtk.Dialog(title="Save As", transient_for=window, modal=True)
         dialog.set_name("save-as-dialog")
+        # Like a real application, whose windows all share one class.
+        dialog.set_wmclass("glasshand-keylog-gtk3", "Glasshand-keylog-gtk3")
         dialog.get_accessible().set_name("Save As")
         file_entry = named(Gtk.Entry(), "File name")
         file_entry.set_placeholder_text("File name")
