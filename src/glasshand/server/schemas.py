@@ -64,9 +64,11 @@ TOOLS: Final[tuple[dict[str, Any], ...]] = (
     {
         "name": "act",
         "description": "Run 1-50 steps in order, stop at the first error, report changes. Steps: "
-        '{"click":[x,y]|"e12","button"?:"left|right|middle","count"?:1-3} {"type":"text"} '
+        '{"click":[x,y]|"e12","button"?:"left|right|middle","count"?:1-3} '
+        '{"type":"text","into"?:"e7"} '
         '{"key":"ctrl+s"} {"scroll":"up|down|left|right","at":[x,y],"amount"?:1-50} '
-        '{"drag":[[x,y],[x,y]]} {"focus":"w2"} {"wait":ms}. '
+        '{"drag":[[x,y],[x,y]]} {"focus":"w2"} '
+        '{"wait":ms|{"until":"e14"|{"query":"Save"},"timeout"?:ms}}. '
         'Points are in screenshot space: "in":"s<n>", default the latest.',
         "inputSchema": {
             "type": "object",

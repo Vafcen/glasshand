@@ -20,6 +20,7 @@ from PIL import Image
 from tests.mcp_stdio import McpProcess
 
 from glasshand import __version__
+from glasshand.a11y.actions import ElementFacts
 from glasshand.a11y.sensitive import NOT_SENSITIVE, UNKNOWN, Classifier, Reason, Sensitivity
 from glasshand.a11y.tree import A11yNode, A11yTree
 from glasshand.config import AppConfig, Config, Hotkeys, Limits, Policy
@@ -323,6 +324,7 @@ class World:
         self.classify_focus: Classifier | None = None
         self.read_tree: TreeReader | None = None
         self.read_extents: ExtentsReader | None = None
+        self.elements: Any = None
 
     async def screen_locked(self) -> bool:
         self.lock_checks += 1
@@ -349,6 +351,7 @@ class World:
                 classify_focus=self.classify_focus,
                 read_tree=self.read_tree,
                 read_extents=self.read_extents,
+                elements=self.elements,
             )
         )
 
@@ -620,7 +623,13 @@ def test_screenshot_ignores_user_activity_but_is_rate_limited(world: World) -> N
         ({"scroll": "down", "at": "x"}, "at must be an element id"),
         ({"focus": "e2"}, "window id"),
         ({"wait": {"until": 5}}, "wait.until takes"),
-        ({"wait": {"until": ""}}, "wait.until takes"),
+        ({"wait": {"until": ""}}, "wait.until must be an element id"),
+        ({"wait": {"until": "Save"}}, "wait.until must be an element id"),
+        ({"wait": {"until": {"query": ""}}}, "wait.until.query takes"),
+        ({"wait": {"until": {"query": " "}}}, "wait.until.query takes"),
+        ({"wait": {"until": {"query": 3}}}, "wait.until.query takes"),
+        ({"wait": {"until": {"query": "a" * 101}}}, "wait.until.query takes"),
+        ({"wait": {"until": {"query": "a", "x": 1}}}, "unknown key"),
         ({"wait": {"until": "e1", "extra": 1}}, "unknown key"),
         ({"wait": {"until": "e1", "timeout": 10_001}}, "wait.timeout"),
         ({"wait": 10_001}, "wait must be"),
@@ -646,20 +655,10 @@ def test_parse_step_defaults() -> None:
     assert parse_step({"scroll": "up", "at": "e3"}) == appmod.ScrollStep("e3", None, "up", 3)
     assert parse_step({"drag": ["e4", [3, 4]]}) == appmod.DragStep("e4", (3, 4), None)
     assert parse_step({"type": "x", "into": "e7"}) == appmod.TypeStep("x", "e7")
-    assert parse_step({"wait": {"until": "e14"}}) == appmod.WaitStep(0, "e14", 10_000)
-    assert parse_step({"wait": {"until": "Save", "timeout": 3000}}) == appmod.WaitStep(
-        0, "Save", 3000
+    assert parse_step({"wait": {"until": "e14"}}) == appmod.WaitStep(0, "e14", None, 10_000)
+    assert parse_step({"wait": {"until": {"query": " Save "}, "timeout": 3000}}) == appmod.WaitStep(
+        0, None, "Save", 3000
     )
-
-
-def test_parsed_but_unsupported_forms_are_refused_before_anything_runs(world: World) -> None:
-    for step, text in (
-        ({"type": "x", "into": "e7"}, "'into' is not supported yet"),
-        ({"wait": {"until": "e14"}}, "wait until an element is not supported yet"),
-    ):
-        result = act(world, [{"key": "a"}, step])
-        assert text_of(result).startswith(f"error STEP 2/2 INVALID_ARGS: {text}")
-        assert world.keys.chords == []
 
 
 @pytest.mark.parametrize(
@@ -683,9 +682,9 @@ def test_act_rejects_bad_batches(world: World, args: dict[str, Any], message: st
 
 
 def test_act_reports_the_first_invalid_step_before_doing_anything(world: World) -> None:
-    result = act(world, [{"key": "a"}, {"type": "x", "into": "e3"}])
+    result = act(world, [{"key": "a"}, {"type": "x", "into": "3"}])
     assert result.is_error
-    assert text_of(result).startswith("error STEP 2/2 INVALID_ARGS: 'into' is not supported yet")
+    assert text_of(result).startswith("error STEP 2/2 INVALID_ARGS: into must be an element id")
     assert text_of(result).endswith(" · done: 0")
     assert world.keys.chords == []
 
@@ -2054,3 +2053,420 @@ def test_acts_do_not_expire_ids_of_an_earlier_view(world: World, trees: FakeTree
         world.clock.now += 1
         call(app, "act", {"steps": [{"key": "b"}]})
     assert app._ids._generation == generation
+
+
+# --------------------------------------------------------------------------------------------
+# click by Action, type into, wait until (P3-08, P3-09)
+# --------------------------------------------------------------------------------------------
+
+NAME_REF = (_APP, "/name")
+EDIT = frozenset({"EditableText", "Text", "Component", "Action"})
+
+
+class FakeElements:
+    """``Services.elements``: records every call, answers from ``facts_by_path``."""
+
+    def __init__(self) -> None:
+        self.facts_by_path: dict[str, ElementFacts] = {}
+        self.calls: list[tuple[str, Any]] = []
+        self.done = True
+        self.grabbed = True
+        self.error: GlasshandError | None = None
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    async def facts(self, ref: tuple[str, str]) -> ElementFacts:
+        self.calls.append(("facts", ref[1]))
+        self._check()
+        return self.facts_by_path.get(ref[1], ElementFacts(_BASE, frozenset()))
+
+    async def do_default_action(self, ref: tuple[str, str]) -> bool:
+        self.calls.append(("do", ref[1]))
+        self._check()
+        return self.done
+
+    async def grab_focus(self, ref: tuple[str, str]) -> bool:
+        self.calls.append(("grab", ref[1]))
+        self._check()
+        return self.grabbed
+
+    async def insert_text(self, ref: tuple[str, str], text: str) -> None:
+        self.calls.append(("insert", (ref[1], text)))
+        self._check()
+
+
+@pytest.fixture
+def elements(world: World, trees: FakeTrees) -> FakeElements:
+    fake = FakeElements()
+    world.elements = fake
+    return fake
+
+
+def with_interfaces(trees: FakeTrees, path: str, ifaces: frozenset[str]) -> None:
+    assert trees.root is not None
+    kids = tuple(
+        replace(k, interfaces=ifaces) if k.ref[1] == path else k for k in trees.root.children
+    )
+    trees.root = replace(trees.root, children=kids)
+
+
+def steps_of(app: App, *steps: Any) -> str:
+    return text_of(call(app, "act", {"steps": list(steps)}))
+
+
+def quiet(app: App, *steps: Any) -> str:
+    """Like ``steps_of`` without the tree reads of ``return: "changes"``."""
+    return text_of(call(app, "act", {"steps": list(steps), "return": "none"}))
+
+
+def test_id_click_uses_the_default_action(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, frozenset({"Action"}), 1)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"click": "e1"}).startswith("ok 1/1")
+    assert elements.calls == [("facts", "/name"), ("do", "/name")]
+    assert world.mouse.calls == []
+    assert trees.extent_reads == []
+
+
+def test_id_click_without_a_default_action_uses_the_pointer(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, frozenset({"Action"}), 0)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"click": "e1"}).startswith("ok 1/1")
+    assert world.mouse.calls == [("click", 200, 170, 1, 1)]
+    assert ("do", "/name") not in elements.calls
+
+
+@pytest.mark.parametrize("extra", [{"button": "right"}, {"button": "middle"}, {"count": 2}])
+def test_other_buttons_and_counts_always_use_the_pointer(
+    world: World, trees: FakeTrees, elements: FakeElements, extra: dict[str, Any]
+) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, frozenset({"Action"}), 1)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"click": "e1", **extra}).startswith("ok 1/1")
+    assert len(world.mouse.calls) == 1
+    assert elements.calls == []
+
+
+@pytest.mark.parametrize(
+    ("states", "message"),
+    [
+        (frozenset({"visible", "enabled"}), "element e1 is not visible"),
+        (frozenset({"showing", "visible"}), "element e1 is disabled"),
+    ],
+)
+def test_action_click_needs_a_showing_enabled_element(
+    world: World, trees: FakeTrees, elements: FakeElements, states: frozenset[str], message: str
+) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(states, frozenset({"Action"}), 1)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"click": "e1"}).startswith(f"error STEP 1/1 INVALID_ARGS: {message}")
+    assert world.mouse.calls == []
+    assert ("do", "/name") not in elements.calls
+
+
+def test_sensitive_state_alone_counts_as_enabled(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    """GTK4 nodes carry ``sensitive`` but not ``enabled``."""
+    elements.facts_by_path["/name"] = ElementFacts(
+        frozenset({"showing", "sensitive"}), frozenset({"Action"}), 1
+    )
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"click": "e1"}).startswith("ok 1/1")
+
+
+def test_action_click_failures(world: World, trees: FakeTrees, elements: FakeElements) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, frozenset({"Action"}), 1)
+    app = world.app()
+    seen(world, app)
+    elements.done = False
+    assert "A11Y_UNAVAILABLE: element e1 did not accept its default action" in steps_of(
+        app, {"click": "e1"}
+    )
+    elements.done = True
+    elements.error = GlasshandError(ErrorCode.TIMEOUT, "slow")
+    assert steps_of(app, {"click": "e1"}).startswith("error STEP 1/1 TIMEOUT: slow")
+    elements.error = GlasshandError(ErrorCode.STALE_ID, "gone")
+    assert steps_of(app, {"click": "e1"}).startswith("error STEP 1/1 STALE_ID: element e1 no")
+    elements.error = None
+    assert steps_of(app, {"click": "e1"}).startswith("error STEP 1/1 STALE_ID")  # forgotten
+    assert steps_of(app, {"click": "e50"}).startswith("error STEP 1/1 STALE_ID")
+
+
+def test_action_click_in_a_sensitive_window_is_refused(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    app = world.app()
+    seen(world, app)
+    world.desktop.stacked[0] = replace(EDITOR, info=replace(EDITOR.info, is_shell_modal=True))
+    assert steps_of(app, {"click": "e1"}).startswith("error STEP 1/1 PASSWORD_FIELD")
+    assert elements.calls == []
+
+
+def test_into_inserts_without_any_key_event(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", EDIT)
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, EDIT)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"type": "hello", "into": "e1"}).startswith("ok 1/1")
+    assert elements.calls == [("insert", ("/name", "hello"))]
+    assert world.keys.typed == [] and world.keys.chords == []
+    assert world.mouse.calls == []
+    assert world.audit()[-2]["step"] == "type"
+
+
+def test_into_a_long_text_is_paced_before_anything_is_inserted(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", EDIT)
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"type": "x" * 100, "into": "e1"}).startswith("ok 1/1")
+    assert sum(world.clock.slept) > 1  # 100 characters at 30 per second
+
+
+@pytest.mark.parametrize("change", ["stopped", "password", "gone"])
+def test_checks_run_again_after_the_pacing_of_an_insert(
+    world: World, trees: FakeTrees, elements: FakeElements, change: str
+) -> None:
+    with_interfaces(trees, "/name", EDIT)
+    app = world.app()
+    seen(world, app)
+    sleep = app._s.sleep
+
+    def sleep_then_change(seconds: float) -> None:
+        sleep(seconds)
+        if change == "stopped":
+            world.guardian.stopped = True
+        else:
+            kids = (anode("password text", "Password", path="/name"),)
+            trees.root = anode("frame", "x", *(kids if change == "password" else ()))
+
+    app._s = replace(app._s, sleep=sleep_then_change)
+    out = quiet(app, {"type": "x" * 100, "into": "e1"})
+    assert ("STOPPED" if change == "stopped" else "PASSWORD_FIELD") in out
+    assert elements.calls == []
+
+
+def test_an_element_that_goes_away_before_its_action_is_stale(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    elements.facts_by_path["/name"] = ElementFacts(_BASE, frozenset({"Action"}), 1)
+    app = world.app()
+    seen(world, app)
+
+    async def gone(ref: tuple[str, str]) -> bool:
+        raise GlasshandError(ErrorCode.STALE_ID, "gone")
+
+    elements.do_default_action = gone  # type: ignore[method-assign]
+    assert quiet(app, {"click": "e1"}).startswith("error STEP 1/1 STALE_ID: element e1 no")
+
+
+@pytest.mark.parametrize("path", ["/pw"])
+def test_into_a_sensitive_element_gets_no_input_of_any_kind(
+    world: World, trees: FakeTrees, elements: FakeElements, path: str
+) -> None:
+    with_interfaces(trees, path, EDIT)
+    app = world.app()
+    seen(world, app)
+    out = steps_of(app, {"type": "hunter2", "into": "e2"})
+    assert out.startswith("error STEP 1/1 PASSWORD_FIELD: element e2 is sensitive")
+    assert "hunter2" not in out
+    assert elements.calls == []
+    assert world.keys.typed == [] and world.keys.chords == [] and world.mouse.calls == []
+    assert "policy_denial" in json.dumps(world.audit())
+
+
+def test_into_an_element_that_is_not_in_the_tree_is_unknown_and_refused(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    app = world.app()
+    seen(world, app)
+    trees.root = anode("frame", "Keylog", anode("push button", "x", path="/x"), path="/frame")
+    out = steps_of(app, {"type": "a", "into": "e1"})
+    assert out.startswith("error STEP 1/1 PASSWORD_FIELD") and "unknown" in out
+    assert elements.calls == []
+
+
+def test_into_a_disabled_element_is_refused(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    app = world.app()
+    seen(world, app)
+    out = steps_of(app, {"type": "a", "into": "e3"})  # Save has no enabled/sensitive state
+    assert out.startswith("error STEP 1/1 INVALID_ARGS: element e3 is disabled")
+    assert elements.calls == []
+
+
+def test_into_needs_at_spi_and_a_known_id(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    out = steps_of(app, {"type": "a", "into": "e1"})
+    assert out.startswith("error STEP 1/1 A11Y_UNAVAILABLE: element ids need AT-SPI")
+    world.elements = FakeElements()
+    assert steps_of(world.app(), {"type": "a", "into": "e99"}).startswith("error STEP 1/1 STALE_ID")
+
+
+def test_into_insert_errors(world: World, trees: FakeTrees, elements: FakeElements) -> None:
+    with_interfaces(trees, "/name", EDIT)
+    app = world.app()
+    seen(world, app)
+    elements.error = GlasshandError(ErrorCode.INVALID_ARGS, "the element took 2 of 5 characters")
+    assert "took 2 of 5" in steps_of(app, {"type": "hello", "into": "e1"})
+    elements.error = GlasshandError(ErrorCode.STALE_ID, "gone")
+    assert "STALE_ID: element e1 no longer exists" in steps_of(app, {"type": "a", "into": "e1"})
+
+
+def test_into_without_edittext_focuses_then_types_with_every_keyboard_check(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", frozenset({"Component"}))
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"type": "hi", "into": "e1"}).startswith("ok 1/1")
+    assert elements.calls == [("grab", "/name")]
+    assert "".join(world.keys.typed) == "hi"
+    assert world.mouse.calls == []
+
+
+def test_into_without_component_clicks_the_centre_to_focus(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, {"type": "hi", "into": "e1"}).startswith("ok 1/1")
+    assert world.mouse.calls == [("click", 200, 170, 1, 1)]
+    assert "".join(world.keys.typed) == "hi"
+    assert elements.calls == []
+
+
+def test_into_focus_failures_type_nothing(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", frozenset({"Component"}))
+    app = world.app()
+    seen(world, app)
+    elements.grabbed = False
+    assert "FOCUS_CHANGED: element e1 did not take the focus" in steps_of(
+        app, {"type": "hi", "into": "e1"}
+    )
+    elements.grabbed = True
+    world.desktop.focus = "w2"  # the focus went to another window
+    assert "FOCUS_CHANGED: w1 does not have the focus" in steps_of(
+        app, {"type": "hi", "into": "e1"}
+    )
+    world.desktop.focus = "w1"
+    world.keys.unmappable = "§"
+    before = list(elements.calls)
+    assert "UNMAPPABLE_CHAR" in steps_of(app, {"type": "§", "into": "e1"})
+    assert elements.calls == before  # nothing touched
+    elements.error = GlasshandError(ErrorCode.STALE_ID, "gone")
+    world.keys.unmappable = ""
+    assert "STALE_ID" in steps_of(app, {"type": "hi", "into": "e1"})
+    assert world.keys.typed == []
+
+
+def test_into_keyboard_path_still_classifies_the_focused_element(
+    world: World, trees: FakeTrees, elements: FakeElements
+) -> None:
+    with_interfaces(trees, "/name", frozenset({"Component"}))
+    world.classify_focus = verdict_of(Sensitivity(Reason.PASSWORD_ROLE))
+    app = world.app()
+    seen(world, app)
+    out = steps_of(app, {"type": "hi", "into": "e1"})
+    assert "PASSWORD_FIELD: the focused field of w1 is sensitive" in out
+    assert world.keys.typed == []
+
+
+def wait_step(until: Any, timeout: int = 1000) -> dict[str, Any]:
+    return {"wait": {"until": until, "timeout": timeout}}
+
+
+def test_wait_until_an_element_is_showing(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    assert steps_of(app, wait_step("e1")).startswith("ok 1/1")
+    assert world.clock.slept in ([0.3], [])  # only the settle wait
+
+
+def test_wait_until_a_query_matches_once_the_dialog_appears(world: World, trees: FakeTrees) -> None:
+    reads = {"n": 0}
+    original = trees.read_tree
+
+    async def reading(win: WindowSnapshot, title: str | None) -> A11yTree:
+        reads["n"] += 1
+        if reads["n"] == 4:
+            trees.root = anode("frame", "Keylog", anode("dialog", "Save As", path="/dlg"))
+        return await original(win, title)
+
+    world.read_tree = reading
+    out = quiet(world.app(), wait_step({"query": "save as"}, 5000))
+    assert out.startswith("ok 1/1")
+    assert reads["n"] == 4
+    assert world.clock.slept[:3] == [0.2, 0.2, 0.2]  # reads at least 200 ms apart
+
+
+def test_wait_until_times_out_within_its_budget(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    trees.calls.clear()
+    out = quiet(app, wait_step({"query": "Nothing here"}, 1000))
+    assert out.startswith("error STEP 1/1 TIMEOUT: query 'Nothing here' did not appear")
+    assert len(trees.calls) == 5  # polls at 0, 0.2 ... 0.8 s
+    assert sum(world.clock.slept) <= 1.0
+    assert steps_of(app, wait_step({"query": "zzz"}, 0)).startswith("error STEP 1/1 TIMEOUT")
+
+
+def test_wait_until_an_id_that_is_hidden_times_out(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    assert trees.root is not None
+    kids = tuple(
+        replace(k, states=frozenset({"visible"})) if k.ref[1] == "/name" else k
+        for k in trees.root.children
+    )
+    trees.root = replace(trees.root, children=kids)
+    assert steps_of(app, wait_step("e1", 400)).startswith("error STEP 1/1 TIMEOUT: e1 did not")
+    assert steps_of(app, wait_step("e77")).startswith("error STEP 1/1 STALE_ID")
+
+
+def test_wait_until_refusals(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    world.desktop.focus = "w3"  # not allowed
+    assert steps_of(app, wait_step("e1")).startswith("error STEP 1/1 APP_NOT_ALLOWED")
+    world.desktop.focus = "w1"
+    trees.error = GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "no bus")
+    assert steps_of(app, wait_step("e1")).startswith("error STEP 1/1 A11Y_UNAVAILABLE: no bus")
+    trees.error = GlasshandError(ErrorCode.TIMEOUT, "slow")  # a slow app: keep polling
+    assert steps_of(app, wait_step("e1", 400)).startswith("error STEP 1/1 TIMEOUT: e1 did not")
+    world.guardian.stopped = True
+    assert steps_of(app, wait_step("e1")).startswith("error STEP 1/1 STOPPED")
+
+
+def test_wait_until_needs_the_tree_reader(world: World) -> None:
+    out = steps_of(world.app(), wait_step({"query": "Save"}))
+    assert out.startswith("error STEP 1/1 A11Y_UNAVAILABLE: waiting for an element needs AT-SPI")
+
+
+def test_wait_until_bounds_a_hanging_read(world: World, trees: FakeTrees) -> None:
+    async def hang(win: WindowSnapshot, title: str | None) -> A11yTree:
+        await asyncio.sleep(30)
+        raise AssertionError("unreachable")
+
+    world.read_tree = hang
+    out = steps_of(world.app(), wait_step({"query": "Save"}, 100))
+    assert out.startswith("error STEP 1/1 TIMEOUT")

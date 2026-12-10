@@ -35,6 +35,7 @@ from typing import Final, NoReturn, Protocol
 
 from PIL import Image
 
+from glasshand.a11y.actions import ElementOps
 from glasshand.a11y.bus import A11yBus
 from glasshand.a11y.element import Extents, read_extents
 from glasshand.a11y.ids import ObjectRef
@@ -218,6 +219,7 @@ def build_app(
         classify_focus=make_classifier(a11y),  # the same bus: a tripped bus gives None verdicts
         read_tree=tree_of,
         read_extents=extents_of,
+        elements=ElementOps(a11y),
     )
     return App(services)
 

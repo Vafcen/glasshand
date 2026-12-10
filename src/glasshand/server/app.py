@@ -48,10 +48,17 @@ from mcp.server.stdio import stdio_server
 
 from glasshand import __version__
 from glasshand.a11y import view as a11y_view
+from glasshand.a11y.actions import (
+    ElementFacts,
+    element_showing,
+    facts_of,
+    find_node,
+    query_shown,
+)
 from glasshand.a11y.diff import diff as a11y_diff
 from glasshand.a11y.element import Extents, on_screen, window_offset
 from glasshand.a11y.ids import ElementIds, ObjectRef
-from glasshand.a11y.sensitive import Classifier
+from glasshand.a11y.sensitive import Classifier, classify
 from glasshand.a11y.tree import A11yTree
 from glasshand.config import AppConfig, Config
 from glasshand.config import Limits as ConfigLimits
@@ -97,10 +104,15 @@ _RETURN_MODES: Final = ("changes", "none", "view", "screenshot")
 _ELEMENT_ID_RE: Final = re.compile(r"e[1-9][0-9]{0,6}")
 _A11Y_DOWN: Final = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
 """Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
+RECHECK_AFTER_S: Final = 0.1
+"""Longest wait between the checks on an ``into`` target and the insert without redoing them."""
 BEFORE_READ_CAP_S: Final = 2.0
 """Longest the tree read before the first step may take: a slow app must not stall the batch."""
 MAX_OFFSET: Final = 1_000_000
 MAX_UNTIL_CHARS: Final = 100
+WAIT_POLL_S: Final = 0.2
+"""Least time between two tree reads of a ``wait until``."""
+MIN_POLL_READ_S: Final = 0.05
 _POLICY_CODES: Final = frozenset(
     {
         ErrorCode.APP_NOT_ALLOWED,
@@ -201,6 +213,18 @@ class A11yHealth(Protocol):
     def status_text(self) -> str: ...
 
 
+class Elements(Protocol):
+    """Acts on single elements (``a11y.actions.ElementOps``)."""
+
+    async def facts(self, ref: ObjectRef) -> ElementFacts: ...
+
+    async def do_default_action(self, ref: ObjectRef) -> bool: ...
+
+    async def grab_focus(self, ref: ObjectRef) -> bool: ...
+
+    async def insert_text(self, ref: ObjectRef, text: str) -> None: ...
+
+
 TreeReader = Callable[[WindowSnapshot, str | None], Awaitable[A11yTree]]
 """Reads the accessibility tree of a window (and its title, a tie-breaker); bounded by the
 view timeout. Raises ``A11Y_UNAVAILABLE`` / ``TIMEOUT`` when AT-SPI cannot answer."""
@@ -239,6 +263,9 @@ class Services:
     """Feeds ``view`` and ``return: "view"``; ``None`` gives the no-AT-SPI fallback text."""
     read_extents: ExtentsReader | None = None
     """Resolves element-id targets of ``act`` to a point; ``None`` refuses them."""
+    elements: Elements | None = None
+    """Default action, text insertion and focus by element; ``None`` keeps id clicks on the
+    pointer and refuses ``into``."""
 
 
 def app_for_window(config: Config, window: WindowSnapshot) -> AppConfig | None:
@@ -361,6 +388,9 @@ class FocusStep:
 class WaitStep:
     ms: int = 0
     until: str | None = None
+    """An element id to wait for."""
+    query: str | None = None
+    """Or a case-insensitive substring of a shown node's name or role."""
     timeout_ms: int | None = None
 
 
@@ -433,10 +463,16 @@ def _parse_wait(_raw: Mapping[str, Any], value: object, _space: str | None) -> S
     if isinstance(value, dict):
         _only(value, frozenset({"until", "timeout"}), "wait")
         until = value.get("until")
-        if not isinstance(until, str) or not 1 <= len(until) <= MAX_UNTIL_CHARS:
-            raise _invalid("wait.until takes an element id or a query")
         timeout = _int(value.get("timeout", MAX_WAIT_MS), "wait.timeout", 0, MAX_WAIT_MS)
-        return WaitStep(until=until, timeout_ms=timeout)
+        if isinstance(until, dict):
+            _only(until, frozenset({"query"}), "wait.until")
+            query = until.get("query")
+            if not isinstance(query, str) or not 1 <= len(query.strip()) <= MAX_UNTIL_CHARS:
+                raise _invalid(f"wait.until.query takes 1..{MAX_UNTIL_CHARS} characters")
+            return WaitStep(query=query.strip(), timeout_ms=timeout)
+        if not isinstance(until, str):
+            raise _invalid('wait.until takes an element id such as e14 or {"query": "Save"}')
+        return WaitStep(until=_element_id(until, "wait.until"), timeout_ms=timeout)
     return WaitStep(_int(value, "wait", 0, MAX_WAIT_MS))
 
 
@@ -449,14 +485,6 @@ _PARSERS: Final[dict[str, Callable[[Mapping[str, Any], object, str | None], Step
     "focus": _parse_focus,
     "wait": _parse_wait,
 }
-
-
-def require_supported(step: Step) -> None:
-    """Refuse the parsed forms whose behaviour belongs to later tasks (``INVALID_ARGS``)."""
-    if isinstance(step, TypeStep) and step.into is not None:
-        raise _invalid("'into' is not supported yet; click the element, then type")
-    if isinstance(step, WaitStep) and step.until is not None:
-        raise _invalid("wait until an element is not supported yet; wait milliseconds")
 
 
 def parse_step(raw: object) -> Step:
@@ -491,6 +519,18 @@ def _image(shot: Screenshot) -> types.ImageContent:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Element:
+    """An element a step acts on through AT-SPI (default action, or ``into``)."""
+
+    eid: str
+    ref: ObjectRef
+    insert: bool = False
+    """``into``: insert with ``EditableText`` (no key events) instead of typing."""
+    focusable: bool = False
+    """``into`` without ``insert``: the element has ``Component.GrabFocus``."""
+
+
 @dataclass(slots=True)
 class _Gate:
     """What the policy stage resolved for one step: the window and root points it acts on."""
@@ -498,6 +538,7 @@ class _Gate:
     window: WindowSnapshot | None = None
     app: AppConfig | None = None
     points: tuple[tuple[int, int], ...] = ()
+    element: _Element | None = None
 
 
 # --------------------------------------------------------------------------------------------
@@ -805,7 +846,6 @@ class App:
         for index, raw in enumerate(raw_steps):
             try:
                 step = parse_step(raw)
-                require_supported(step)
                 steps.append(step)
             except GlasshandError as exc:
                 return _text(f"{format_error(exc, step=(index + 1, total))} · done: 0"), exc.code
@@ -1065,6 +1105,18 @@ class _Batch:
             limiter.acquire(LimitKind.CLICK, step.count)
         elif isinstance(step, ScrollStep | DragStep):
             limiter.acquire(LimitKind.CLICK)
+        elif isinstance(step, TypeStep) and gate.element is not None:
+            if gate.element.insert:  # paced like typed text, before anything is inserted
+                before = self._s.clock()
+                for start in range(0, len(step.text), CHUNK_CHARS):
+                    self._pace(min(CHUNK_CHARS, len(step.text) - start))
+                if self._s.clock() > before + RECHECK_AFTER_S:
+                    # Pacing took seconds: the stop latch, the user, the lock and the
+                    # element's classification may all have changed meanwhile.
+                    await app._check_live()
+                    await self._policy(step, gate)
+            elif not gate.element.focusable:
+                limiter.acquire(LimitKind.CLICK)  # the focusing click
         # Gate 6: input.
         await self._input(step, gate)
 
@@ -1089,6 +1141,18 @@ class _Batch:
     # -- gate 4 ------------------------------------------------------------------------
 
     async def _policy(self, step: Step, gate: _Gate) -> None:
+        if isinstance(step, TypeStep) and step.into is not None:
+            await self._policy_into(step.into, gate)
+            return
+        if isinstance(step, WaitStep) and (step.until or step.query):
+            gate.window = self._app._view_window(None)
+            if self._s.read_tree is None:
+                raise GlasshandError(
+                    ErrorCode.A11Y_UNAVAILABLE, "waiting for an element needs AT-SPI"
+                )
+            return
+        if await self._plan_action_click(step, gate):
+            return
         if isinstance(step, ClickStep | ScrollStep):
             gate.points = (await self._resolve(step.point, step.space, gate),)
         elif isinstance(step, DragStep):
@@ -1107,6 +1171,88 @@ class _Batch:
                 raise GlasshandError(ErrorCode.STALE_ID, f"window {step.window} no longer exists")
             gate.window = window
             self._require_allowed(window)
+
+    def _find_element(self, eid: str) -> tuple[WindowSnapshot, ObjectRef]:
+        """The allowed window and object behind ``eid`` (``STALE_ID`` if unknown or expired)."""
+        ids = self._app._ids
+        for window in self._s.desktop.windows():
+            if not self._app._allowed(window):
+                continue
+            with contextlib.suppress(GlasshandError):  # STALE_ID: the id is of another window
+                return window, ids.resolve(eid, window.xid)
+        raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists")
+
+    def _gone(self, eid: str, ref: ObjectRef, exc: GlasshandError) -> GlasshandError:
+        """``exc`` unless the object is gone: then the id is dropped and ``STALE_ID`` returned."""
+        if exc.code is not ErrorCode.STALE_ID:
+            return exc
+        self._app._ids.forget(ref)
+        return GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists")
+
+    @staticmethod
+    def _require_usable(eid: str, facts: ElementFacts) -> None:
+        if not facts.showing:
+            raise _invalid(f"element {eid} is not visible")
+        if not facts.enabled:
+            raise _invalid(f"element {eid} is disabled")
+
+    async def _plan_action_click(self, step: Step, gate: _Gate) -> bool:
+        """Plain left click on an id: use the element's default action when it has one.
+
+        The window must be allowed and not sensitive, and the element showing and enabled.
+        ``False`` leaves the click to the pointer (no default action, other button, count > 1,
+        or no element service); right and middle clicks and double clicks always use XTest.
+        """
+        elements = self._s.elements
+        if (
+            elements is None
+            or not isinstance(step, ClickStep)
+            or not isinstance(step.point, str)
+            or step.button != _BUTTONS["left"]
+            or step.count != 1
+        ):
+            return False
+        eid = step.point
+        window, ref = self._find_element(eid)
+        gate.window = window
+        self._require_allowed(window)
+        if is_sensitive_window(window.info):
+            raise GlasshandError(ErrorCode.PASSWORD_FIELD, f"{window.id} is a sensitive window")
+        try:
+            facts = await elements.facts(ref)
+        except GlasshandError as exc:
+            raise self._gone(eid, ref, exc) from None
+        self._require_usable(eid, facts)
+        if not facts.has_default_action:
+            return False
+        gate.element = _Element(eid, ref)
+        return True
+
+    async def _policy_into(self, eid: str, gate: _Gate) -> None:
+        """``type`` into an element: its window is allowed and the element itself is not sensitive.
+
+        The element is classified from a fresh read of its window's tree (fail closed: a node
+        that cannot be found or read is sensitive). Without AT-SPI there is no ``into``:
+        ``type_without_a11y`` never applies because ids need AT-SPI.
+        """
+        window, ref = self._find_element(eid)
+        gate.window = window
+        gate.app = self._require_allowed(window)
+        read, elements = self._s.read_tree, self._s.elements
+        if read is None or elements is None:
+            raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "element ids need AT-SPI")
+        tree = await read(window, self._s.desktop.title(window) or None)
+        found = find_node(tree, ref)
+        node, ancestors = found if found is not None else (None, ())
+        verdict = classify(node, ancestors, window.info)
+        if verdict.sensitive or node is None:
+            reason = verdict.reason or "unknown"
+            raise GlasshandError(
+                ErrorCode.PASSWORD_FIELD, f"element {eid} is sensitive or unknown ({reason})"
+            )
+        facts = facts_of(node)
+        self._require_usable(eid, facts)
+        gate.element = _Element(eid, ref, insert=facts.can_insert, focusable=facts.can_grab_focus)
 
     async def _resolve(
         self, target: PointerTarget, space: str | None, gate: _Gate
@@ -1150,16 +1296,7 @@ class _Batch:
         last seen in), then the element is asked once for its current extents.
         """
         ids = self._app._ids
-        found: tuple[WindowSnapshot, ObjectRef] | None = None
-        for window in self._s.desktop.windows():
-            if not self._app._allowed(window):
-                continue
-            with contextlib.suppress(GlasshandError):  # STALE_ID: the id is of another window
-                found = (window, ids.resolve(eid, window.xid))
-                break
-        if found is None:
-            raise GlasshandError(ErrorCode.STALE_ID, f"element {eid} no longer exists")
-        window, ref = found
+        window, ref = self._find_element(eid)
         read = self._s.read_extents
         if read is None:
             raise GlasshandError(ErrorCode.A11Y_UNAVAILABLE, "element ids need AT-SPI")
@@ -1269,7 +1406,9 @@ class _Batch:
     # -- gate 6 ------------------------------------------------------------------------
 
     async def _input(self, step: Step, gate: _Gate) -> None:
-        if isinstance(step, ClickStep):
+        if isinstance(step, ClickStep) and gate.element is not None:
+            await self._do_action(gate.element)
+        elif isinstance(step, ClickStep):
             (x, y), *_ = gate.points
             self._s.pointer.click(x, y, step.button, step.count)
         elif isinstance(step, ScrollStep):
@@ -1278,14 +1417,99 @@ class _Batch:
         elif isinstance(step, DragStep):
             start, end = gate.points
             self._s.pointer.drag(start, end)
+        elif isinstance(step, TypeStep) and gate.element is not None:
+            await self._type_into(step.text, gate, gate.element)
         elif isinstance(step, TypeStep):
             await self._type(step.text, gate)
         elif isinstance(step, KeyStep):
             self._s.keyboard.press_chord(step.chord)
         elif isinstance(step, FocusStep):
             self._s.desktop.activate(step.window)
+        elif step.until or step.query:
+            await self._wait_until(step)
         else:
             self._wait(step.ms / 1000)
+
+    def _elements(self) -> Elements:
+        elements = self._s.elements
+        assert elements is not None  # noqa: S101 - checked by the policy stage
+        return elements
+
+    async def _do_action(self, target: _Element) -> None:
+        try:
+            done = await self._elements().do_default_action(target.ref)
+        except GlasshandError as exc:
+            raise self._gone(target.eid, target.ref, exc) from None
+        if not done:
+            raise GlasshandError(
+                ErrorCode.A11Y_UNAVAILABLE,
+                f"element {target.eid} did not accept its default action",
+            )
+
+    async def _type_into(self, text: str, gate: _Gate, target: _Element) -> None:
+        """Insert with ``EditableText`` (no key events), or focus the element and type.
+
+        The keyboard path keeps every check of a plain ``type``: the window must hold the focus
+        and the focused element is classified again before each chunk.
+        """
+        window = gate.window
+        assert window is not None  # noqa: S101 - set by the policy stage
+        try:
+            if target.insert:
+                await self._elements().insert_text(target.ref, text)
+                return
+            self._s.keyboard.check_text(text)  # UNMAPPABLE_CHAR before the element is touched
+            if target.focusable:
+                if not await self._elements().grab_focus(target.ref):
+                    raise GlasshandError(
+                        ErrorCode.FOCUS_CHANGED, f"element {target.eid} did not take the focus"
+                    )
+            else:
+                gate.points = (await self._element_centre(target.eid, gate),)
+                self._pointer_targets(gate)
+                self._s.pointer.click(*gate.points[0])
+        except GlasshandError as exc:
+            raise self._gone(target.eid, target.ref, exc) from None
+        focused = self._s.desktop.focused()
+        if focused is None or focused.xid != window.xid:
+            raise GlasshandError(ErrorCode.FOCUS_CHANGED, f"{window.id} does not have the focus")
+        await self._type(text, gate)
+
+    async def _wait_until(self, step: WaitStep) -> None:
+        """Poll the focused window's tree (reads at least ``WAIT_POLL_S`` apart) until it shows
+        the element or a node matching the query; ``TIMEOUT`` when ``timeout_ms`` has passed."""
+        timeout_s = (step.timeout_ms or 0) / 1000
+        deadline = self._s.clock() + timeout_s
+        while True:
+            budget = max(deadline - self._s.clock(), MIN_POLL_READ_S)
+            if await self._poll(step, budget):
+                return
+            if self._s.clock() + WAIT_POLL_S >= deadline:
+                what = step.until or f"query {sanitize(step.query or '', 40)!r}"
+                raise GlasshandError(
+                    ErrorCode.TIMEOUT, f"{what} did not appear within {step.timeout_ms} ms"
+                )
+            self._wait(WAIT_POLL_S)
+
+    async def _poll(self, step: WaitStep, budget_s: float) -> bool:
+        """One bounded read of the focused window; stop and policy are checked each time."""
+        self._app._guardian_state()
+        window = self._app._view_window(None)
+        read = self._s.read_tree
+        assert read is not None  # noqa: S101 - checked by the policy stage
+        try:
+            tree = await asyncio.wait_for(
+                read(window, self._s.desktop.title(window) or None), budget_s
+            )
+        except TimeoutError:
+            return False
+        except GlasshandError as exc:
+            if exc.code is ErrorCode.TIMEOUT:
+                return False
+            raise
+        if step.until is not None:
+            return element_showing(tree, self._app._ids.resolve(step.until))
+        return query_shown(tree, step.query or "")
 
     async def _type(self, text: str, gate: _Gate) -> None:
         """Type in chunks, re-classifying the focused element before every one.
