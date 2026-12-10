@@ -1176,7 +1176,7 @@ def test_nothing_done_means_no_changes_and_no_settle(world: World) -> None:
     result = act(world, [{"key": "a"}])
     assert text_of(result) == "error STEP 1/1 APP_NOT_ALLOWED: w3 is not allowed · done: 0"
     assert world.clock.slept == []
-    assert world.thumbs.calls == []
+    assert len(world.thumbs.calls) == 1  # the "before" thumbnail only, none after
 
 
 def test_input_failure_is_internal(world: World) -> None:
@@ -1828,7 +1828,7 @@ def test_id_clicks_without_a_known_frame_are_refused(world: World, trees: FakeTr
     app = world.app()
     seen(world, app)
     app._frames.clear()
-    result = call(app, "act", {"steps": [{"click": "e1"}]})
+    result = call(app, "act", {"steps": [{"click": "e1"}], "return": "none"})
     assert "INVALID_ARGS: cannot place elements" in text_of(result)
 
 
@@ -2026,3 +2026,31 @@ def test_a_diff_that_cannot_be_rendered_keeps_the_phase2_text(world: World) -> N
     fake = SeqTrees(anode("frame", "K", path="/frame"), leaky)
     with_trees(world, fake)
     assert text_of(act(world, [{"key": "ctrl+s"}], settle_ms=0)).startswith("ok 1/1 · region")
+
+
+def test_nothing_slow_sits_between_the_target_checks_and_the_input(
+    world: World, trees: FakeTrees
+) -> None:
+    """The before-read may take seconds: a stop raised meanwhile must prevent the input."""
+    app = world.app()
+    seen(world, app)
+    original = trees.read_tree
+
+    async def read_then_stop(win: WindowSnapshot, title: str | None) -> A11yTree:
+        world.guardian.stopped = True
+        return await original(win, title)
+
+    app._s = replace(app._s, read_tree=read_then_stop)
+    result = call(app, "act", {"steps": [{"click": "e1"}]})
+    assert "STOPPED" in text_of(result)
+    assert world.mouse.calls == []
+
+
+def test_acts_do_not_expire_ids_of_an_earlier_view(world: World, trees: FakeTrees) -> None:
+    app = world.app()
+    seen(world, app)
+    generation = dict(app._ids._generation)
+    for _ in range(4):
+        world.clock.now += 1
+        call(app, "act", {"steps": [{"key": "b"}]})
+    assert app._ids._generation == generation

@@ -17,8 +17,9 @@ before) every shown node of ``after``, the window's top-level node included, is 
 A partial read cannot be diffed reliably (a node that was not read looks new or gone); callers
 fall back to another change text for partial trees.
 
-Ids are issued like the view does: one generation of the window per tree, ``see`` for every shown
-node, so ids in the lines are the ones usable in the next ``act``.
+Every shown node is recorded with ``ElementIds.see``, so ids in the lines are the ones usable in the
+next ``act``. No generation is begun: only a view ages ids, or a couple of acts would expire the
+ids of a subtree or list page the agent is still working on.
 
 Pure module: no I/O, no clock.
 """
@@ -59,8 +60,8 @@ def diff(before: A11yTree | None, after: A11yTree | None, ids: ElementIds) -> li
 def _register(
     xid: int, root: A11yNode, ids: ElementIds, *, include_root: bool
 ) -> dict[ObjectRef, str]:
-    """Issue (or look up) the id of every node view would show; one generation of the window."""
-    ids.begin_generation(xid)
+    """Issue (or look up) the id of every node view would show, without ageing any id."""
+    ids.ensure_generation(xid)
     return {n.ref: ids.see(xid, n.ref) for n in shown_nodes(root, include_start=include_root)}
 
 

@@ -96,9 +96,9 @@ _BUTTONS: Final = {"left": 1, "middle": 2, "right": 3}
 _RETURN_MODES: Final = ("changes", "none", "view", "screenshot")
 _ELEMENT_ID_RE: Final = re.compile(r"e[1-9][0-9]{0,6}")
 _A11Y_DOWN: Final = frozenset({ErrorCode.A11Y_UNAVAILABLE, ErrorCode.TIMEOUT})
+"""Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
 BEFORE_READ_CAP_S: Final = 2.0
 """Longest the tree read before the first step may take: a slow app must not stall the batch."""
-"""Errors of a tree read that turn a ``view`` into the no-AT-SPI fallback text."""
 MAX_OFFSET: Final = 1_000_000
 MAX_UNTIL_CHARS: Final = 100
 _POLICY_CODES: Final = frozenset(
@@ -1049,6 +1049,12 @@ class _Batch:
         app = self._app
         # Gates 1-3.
         await app._check_live()
+        if self._changes and self.before is None:
+            # Before the policy gate: the read may take seconds, and nothing slow may sit
+            # between the checks on the target and the input.
+            self._start_changes()
+            await self._read_before_tree()
+            await app._check_live()
         # Gate 4: policy on the target.
         await self._policy(step, gate)
         # Gate 5: rate limiter.
@@ -1059,9 +1065,6 @@ class _Batch:
             limiter.acquire(LimitKind.CLICK, step.count)
         elif isinstance(step, ScrollStep | DragStep):
             limiter.acquire(LimitKind.CLICK)
-        if self._changes and self.before is None:
-            self._start_changes()
-            await self._read_before_tree()
         # Gate 6: input.
         await self._input(step, gate)
 

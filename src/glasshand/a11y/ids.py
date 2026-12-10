@@ -80,6 +80,11 @@ class ElementIds:
                 self._drop(number)
         return generation
 
+    def ensure_generation(self, window_xid: int) -> None:
+        """Start the window's first generation if it has none; never ages any id."""
+        if window_xid not in self._generation:
+            self.begin_generation(window_xid)
+
     def see(self, window_xid: int, ref: ObjectRef) -> str:
         """Record ``ref`` as seen in the current generation of ``window_xid``; return its id.
 
